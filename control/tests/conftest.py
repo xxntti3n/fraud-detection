@@ -38,7 +38,19 @@ def session(postgres_url):
 def entity_type(session):
     from fraud_control.models import EntityType
 
-    et = EntityType(id=uuid.uuid4(), name="driver", schema_json={"id": "string"})
+    et = EntityType(
+        id=uuid.uuid4(),
+        name="driver",
+        schema_json={
+            "properties": {
+                "entity_id": {"type": "string"},
+                "event_id": {"type": "string"},
+                "event_type": {"type": "string"},
+                "amount": {"type": "number"},
+                "driver_id": {"type": "string"},
+            }
+        },
+    )
     session.add(et)
     session.commit()
     return et
@@ -65,3 +77,67 @@ def rule(session, entity_type):
     session.add(r)
     session.commit()
     return r
+
+
+TEST_JWT_SECRET = "test-secret-do-not-ship-0123456789abcdef"
+
+
+class FakeGateway:
+    """Thay SqlGateway: ghi lại lời gọi, không nói chuyện với Flink."""
+
+    def __init__(self) -> None:
+        self.explained: list[list[str]] = []
+        self.jobs: list[str] = []
+        self.cancelled: list[str] = []
+        self.explain_error: Exception | None = None
+        self._counter = 0
+
+    def explain(self, statements: list[str]) -> None:
+        if self.explain_error is not None:
+            raise self.explain_error
+        self.explained.append(list(statements))
+
+    def submit(self, statements: list[str], name: str) -> str:
+        self._counter += 1
+        job_id = f"job-{self._counter}"
+        self.jobs.append(job_id)
+        return job_id
+
+    def cancel(self, job_id: str) -> None:
+        self.cancelled.append(job_id)
+
+    def status(self, job_id: str) -> str:
+        return "CANCELED" if job_id in self.cancelled else "RUNNING"
+
+
+@pytest.fixture()
+def fake_gateway():
+    return FakeGateway()
+
+
+@pytest.fixture()
+def client(postgres_url, fake_gateway, entity_type, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from fraud_control.api.main import create_app
+    from fraud_control.auth import create_token, hash_password
+    from fraud_control.db import session_factory
+    from fraud_control.models import User
+
+    monkeypatch.setenv("JWT_SECRET", TEST_JWT_SECRET)
+    factory = session_factory(postgres_url)
+    with factory() as s:
+        user = User(
+            id=uuid.uuid4(),
+            email="admin@example.com",
+            password_hash=hash_password("pw"),
+            role="admin",
+        )
+        s.add(user)
+        s.commit()
+        token = create_token(str(user.id), "admin")
+
+    app = create_app(factory, fake_gateway)
+    with TestClient(app) as test_client:
+        test_client.headers["Authorization"] = f"Bearer {token}"
+        yield test_client
