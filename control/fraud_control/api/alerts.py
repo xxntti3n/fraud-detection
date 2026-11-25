@@ -37,6 +37,30 @@ def list_alerts(
     ]
 
 
+@router.get("/{verdict_id}")
+def get_alert(
+    verdict_id: str,
+    session: Session = Depends(get_session),
+    _: dict = Depends(require_user),
+) -> dict:
+    alert = session.get(Alert, verdict_id)
+    if alert is None:
+        raise HTTPException(404, "alert không tồn tại")
+    return {
+        "verdict_id": alert.verdict_id,
+        "rule_id": str(alert.rule_id) if alert.rule_id else None,
+        "rule_version": alert.rule_version,
+        "entity_id": alert.entity_id,
+        "event_id": alert.event_id,
+        "severity": alert.severity,
+        "decision": alert.decision,
+        "confidence": alert.confidence,
+        "reasons": alert.reasons,
+        "status": alert.status,
+        "created_at": alert.created_at,
+    }
+
+
 @router.patch("/{verdict_id}")
 def update_alert(
     verdict_id: str,

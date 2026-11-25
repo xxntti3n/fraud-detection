@@ -110,13 +110,52 @@ class FakeGateway:
         return "CANCELED" if job_id in self.cancelled else "RUNNING"
 
 
+class FakeTrino:
+    """Thay TrinoClient: trả dữ liệu theo loại câu, hoặc ném lỗi đã đặt trước."""
+
+    def __init__(self) -> None:
+        self.event_rows: list[list] = []
+        self.hit_rows: list[list] = []
+        self.error: Exception | None = None
+        self.queries: list[str] = []
+
+    def query(self, sql: str) -> list[list]:
+        self.queries.append(sql)
+        if self.error is not None:
+            raise self.error
+        return self.hit_rows if "rule_hits" in sql else self.event_rows
+
+
+class FakeFlink:
+    """Thay FlinkClient: trả danh sách job đã đặt trước."""
+
+    def __init__(self) -> None:
+        self.rows: list[dict] = []
+        self.error: Exception | None = None
+
+    def overview(self) -> list[dict]:
+        if self.error is not None:
+            raise self.error
+        return self.rows
+
+
 @pytest.fixture()
 def fake_gateway():
     return FakeGateway()
 
 
 @pytest.fixture()
-def client(postgres_url, fake_gateway, entity_type, monkeypatch):
+def fake_trino():
+    return FakeTrino()
+
+
+@pytest.fixture()
+def fake_flink():
+    return FakeFlink()
+
+
+@pytest.fixture()
+def client(postgres_url, fake_gateway, fake_trino, fake_flink, entity_type, monkeypatch):
     from fastapi.testclient import TestClient
 
     from fraud_control.api.main import create_app
@@ -137,7 +176,7 @@ def client(postgres_url, fake_gateway, entity_type, monkeypatch):
         s.commit()
         token = create_token(str(user.id), "admin")
 
-    app = create_app(factory, fake_gateway)
+    app = create_app(factory, fake_gateway, trino=fake_trino, flink=fake_flink)
     with TestClient(app) as test_client:
         test_client.headers["Authorization"] = f"Bearer {token}"
         yield test_client

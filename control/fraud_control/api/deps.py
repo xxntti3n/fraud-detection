@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from ..auth import decode_token
 from ..sql_gateway import SqlGateway
+from ..traffic import FlinkClient, TrinoClient
 
 
 def get_session(request: Request) -> Iterator[Session]:
@@ -18,6 +19,14 @@ def get_session(request: Request) -> Iterator[Session]:
 
 def get_gateway(request: Request) -> SqlGateway:
     return request.app.state.gateway
+
+
+def get_trino(request: Request) -> TrinoClient:
+    return request.app.state.trino
+
+
+def get_flink(request: Request) -> FlinkClient:
+    return request.app.state.flink
 
 
 def require_user(authorization: str = Header(default="")) -> dict:

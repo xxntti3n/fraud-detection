@@ -62,6 +62,19 @@ def create_rule(
     return _rule_out(rule)
 
 
+@router.post("/preview")
+def preview_rule(
+    payload: dict = Body(...),
+    session: Session = Depends(get_session),
+    _: dict = Depends(require_role("analyst", "admin")),
+) -> dict:
+    """SQL mà rule sẽ chạy — trang /rules hiện trước khi analyst bấm tạo (không ghi DB)."""
+    entity = _entity(session, str(payload.get("entity", "")))
+    form = _form(payload, entity)
+    sql = build_rule_sql(form, "preview", 1)
+    return {"sql": "\n\n".join(sql.statements), "statements": sql.statements}
+
+
 @router.put("/{rule_id}")
 def update_rule(
     rule_id: str,
