@@ -119,3 +119,22 @@ CREATE TABLE IF NOT EXISTS lake.gold.rule_hits (
   'write.format.default' = 'parquet'
 );
 
+-- Verdict của Job C (jobs/agent). Cột khớp AgentJob.VERDICT_SCHEMA; bảng Postgres `alerts`
+-- (JDBC, upsert theo verdict_id) là bản sao cho UI đọc.
+CREATE TABLE IF NOT EXISTS lake.gold.verdicts (
+  verdict_id STRING,
+  candidate_id STRING,
+  prompt_version STRING,
+  rule_id STRING,
+  rule_version INT,
+  entity_id STRING,
+  event_id STRING,
+  severity STRING,
+  decision STRING,
+  reasons STRING,
+  confidence DOUBLE
+) WITH (
+  'format-version' = '3',
+  'write.format.default' = 'parquet'
+);
+
