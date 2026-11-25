@@ -3,6 +3,7 @@ package com.example.fraud.agent;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -52,6 +53,18 @@ public final class VerdictParser {
           node.path("confidence").asDouble(0.0));
     } catch (IOException | RuntimeException e) {
       return error(candidateId, promptVersion, e.getClass().getSimpleName() + ": " + e.getMessage());
+    }
+  }
+
+  /**
+   * reasons cho cột {@code alerts.reasons} (JSONB): một mảng JSON, không phải chuỗi nối "; " —
+   * Postgres không cast được text thường sang jsonb qua {@code stringtype=unspecified}.
+   */
+  public static String reasonsJson(List<String> reasons) {
+    try {
+      return MAPPER.writeValueAsString(reasons);
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
     }
   }
 

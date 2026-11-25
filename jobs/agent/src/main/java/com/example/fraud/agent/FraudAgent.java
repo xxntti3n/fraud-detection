@@ -78,7 +78,7 @@ public class FraudAgent extends Agent {
     row.put("event_id", candidate.eventId);
     row.put("severity", candidate.severity);
     row.put("decision", verdict.decision());
-    row.put("reasons", String.join("; ", verdict.reasons()));
+    row.put("reasons", VerdictParser.reasonsJson(verdict.reasons()));
     row.put("confidence", verdict.confidence());
     return row;
   }

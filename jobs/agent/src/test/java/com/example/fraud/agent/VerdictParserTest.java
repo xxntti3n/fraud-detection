@@ -39,6 +39,17 @@ class VerdictParserTest {
   }
 
   @Test
+  void reasonsSerializeAsJsonArrayForAlertsJsonb() {
+    // alerts.reasons là JSONB (control/models.py): chuỗi nối "; " không cast được sang
+    // jsonb qua stringtype=unspecified, nên agent phải ghi một mảng JSON.
+    Verdict verdict = VerdictParser.parse(VALID, "c1", "v1");
+    assertEquals(
+        "[\"3 lần/10 phút\",\"tổng 75tr\"]",
+        VerdictParser.reasonsJson(verdict.reasons()),
+        "reasons phải là JSON array hợp lệ cho cột jsonb");
+  }
+
+  @Test
   void verdictIdIsStableForSameCandidateAndPrompt() {
     Verdict once = VerdictParser.parse(VALID, "c1", "v1");
     Verdict twice = VerdictParser.parse(VALID, "c1", "v1");
