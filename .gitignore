@@ -27,3 +27,7 @@ coverage/
 # Local scratch
 .superpowers/
 .DS_Store
+
+# Output của scripts/generator.py
+labels.csv
+seed/
