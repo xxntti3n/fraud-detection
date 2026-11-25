@@ -35,6 +35,16 @@ def test_publish_explains_then_submits(client, fake_gateway):
     assert res.json()["flink_job_id"] == fake_gateway.jobs[-1]
 
 
+def test_publish_prepends_job_b_template(client, fake_gateway):
+    rule = create_rule(client)
+    res = client.post(f"/api/rules/{rule['id']}/publish")
+    assert res.status_code == 200, res.text
+    explained = fake_gateway.explained[-1]
+    assert explained[:2] == ["USE CATALOG fluss", "USE fraud"], "khung session đứng trước"
+    assert any("ROW_NUMBER() OVER" in sql for sql in explained), "có bảng dedupe"
+    assert explained[-1].startswith("INSERT INTO lake.gold.rule_hits")
+
+
 def test_publish_surfaces_sql_error_as_422(client, fake_gateway):
     from fraud_control.sql_gateway import SqlError
 

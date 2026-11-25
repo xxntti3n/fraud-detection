@@ -228,7 +228,7 @@ def build_rule_sql(rule: RuleForm, rule_id: str, version: int) -> RuleSql:
 
     reasons_literal = literal(", ".join(reasons))
     hit_insert = (
-        "INSERT INTO rule_hits\n"
+        "INSERT INTO lake.gold.rule_hits\n"
         "SELECT hit_id,\n"
         f"       {literal(rule_id)},\n"
         f"       {version},\n"
@@ -246,7 +246,7 @@ def build_rule_sql(rule: RuleForm, rule_id: str, version: int) -> RuleSql:
     candidate_insert = None
     if rule.mode == "enforce":
         candidate_insert = (
-            "INSERT INTO detect_candidates\n"
+            "INSERT INTO fluss.fraud.detect_candidates\n"
             "SELECT hit_id,\n"
             "       hit_id,\n"
             f"       {literal(rule_id)},\n"

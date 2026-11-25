@@ -36,7 +36,28 @@ CREATE TABLE IF NOT EXISTS fluss.fraud.events_normalized (
   event_type STRING,
   amount DECIMAL(18, 2),
   ts_event TIMESTAMP_LTZ(3),
-  received_at TIMESTAMP_LTZ(3)
+  received_at TIMESTAMP_LTZ(3),
+  -- Event time cho cửa sổ HOP của Job B (spec §8). Fluss giữ khai báo này ở catalog
+  -- dưới dạng `schema.watermark.*` — đã kiểm trong FlinkCatalogITCase của apache/fluss.
+  WATERMARK FOR ts_event AS ts_event - INTERVAL '5' SECOND
+);
+
+-- Hàng đợi candidate cho tầng agent (Task 7 đọc). Cột theo R1 trong ledger.
+CREATE TABLE IF NOT EXISTS fluss.fraud.detect_candidates (
+  candidate_id STRING,
+  hit_id STRING,
+  rule_id STRING,
+  rule_version INT,
+  rule_name STRING,
+  entity_type STRING,
+  entity_id STRING,
+  event_id STRING,
+  severity STRING,
+  route STRING,
+  reasons STRING,
+  evidence STRING,
+  window_start TIMESTAMP_LTZ(3),
+  window_end TIMESTAMP_LTZ(3)
 );
 
 CREATE TABLE IF NOT EXISTS fluss.fraud.ops_dead_letter (

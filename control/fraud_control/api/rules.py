@@ -1,13 +1,16 @@
 """Vòng đời rule: form → SQL → EXPLAIN → job. Mỗi rule chỉ giữ đúng một job đang chạy."""
 
+import re
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from ..config import get_settings
 from ..models import Backtest, EntityType, Rule, RuleDeployment, RuleVersion
 from ..rule_sql import RuleForm, build_rule_sql, validate_form
 from ..sql_gateway import SqlError, SqlGateway
@@ -15,6 +18,11 @@ from .deps import get_gateway, get_session, require_role
 
 router = APIRouter(prefix="/api/rules", tags=["rules"])
 MAX_RUNNING_RULES = 50
+# Khối chạy được trong khung job B (jobs/sql/20_job_b_template.sql); rule SQL nối sau.
+TEMPLATE_BLOCKS = (
+    ("-- >>> session begin", "-- >>> session end"),
+    ("-- >>> logic begin", "-- >>> logic end"),
+)
 
 
 @router.get("")
@@ -108,10 +116,11 @@ def publish_rule(
 
     form = _form({**rule.form_json, "mode": rule.mode}, _entity_of(session, rule))
     sql = build_rule_sql(form, str(rule.id), rule.current_version)
+    statements = _job_statements(sql.statements)
     try:
-        gateway.explain(sql.statements)
+        gateway.explain(statements)
         job_id = gateway.submit(
-            sql.statements, f"rule-{rule.id}-v{rule.current_version}"
+            statements, f"rule-{rule.id}-v{rule.current_version}"
         )
     except SqlError as exc:
         raise HTTPException(422, f"SQL không hợp lệ: {exc}") from exc
@@ -181,9 +190,10 @@ def backtest_rule(
     rule = _rule_or_404(session, rule_id)
     form = _form({**rule.form_json, "mode": rule.mode}, _entity_of(session, rule))
     sql = build_rule_sql(form, str(rule.id), rule.current_version)
+    statements = _job_statements(sql.statements)
     try:
-        gateway.explain(sql.statements)
-        job_id = gateway.submit(sql.statements, f"backtest-{rule.id}-v{rule.current_version}")
+        gateway.explain(statements)
+        job_id = gateway.submit(statements, f"backtest-{rule.id}-v{rule.current_version}")
     except SqlError as exc:
         raise HTTPException(422, f"SQL không hợp lệ: {exc}") from exc
     backtest = Backtest(
@@ -258,6 +268,20 @@ def _rule_or_404(session: Session, rule_id: str) -> Rule:
     if rule is None:
         raise HTTPException(404, "rule không tồn tại")
     return rule
+
+
+def _job_statements(rule_statements: list[str]) -> list[str]:
+    """Khung job B đứng trước SQL của rule: thiếu nó thì job không có nguồn `events_normalized`
+    và mất bảng dedupe (spec §9)."""
+    path = get_settings().job_b_template_path
+    text = Path(path).read_text(encoding="utf-8")
+    template: list[str] = []
+    for begin, end in TEMPLATE_BLOCKS:
+        if begin not in text or end not in text:
+            raise RuntimeError(f"khung job B thiếu marker {begin!r}: {path}")
+        body = text[text.index(begin) + len(begin) : text.index(end)]
+        template += [s.strip() for s in re.sub(r"(?m)^\s*--.*$", "", body).split(";") if s.strip()]
+    return template + rule_statements
 
 
 def _sql(form: RuleForm, rule: Rule, version: int) -> str:

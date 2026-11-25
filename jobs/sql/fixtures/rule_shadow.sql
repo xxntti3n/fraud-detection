@@ -11,7 +11,7 @@ WHERE event_type = 'payment' AND amount > 20000000
 GROUP BY entity_id, window_start, window_end
 HAVING COUNT(*) >= 3 AND SUM(amount) >= 50000000
 
-INSERT INTO rule_hits
+INSERT INTO lake.gold.rule_hits
 SELECT hit_id,
        'r-1024',
        3,
