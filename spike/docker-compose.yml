@@ -1,0 +1,93 @@
+services:
+  zookeeper:
+    image: zookeeper:3.9
+    environment:
+      ZOO_4LW_COMMANDS_WHITELIST: srvr,ruok
+    ports:
+      - "2181:2181"
+
+  coordinator-server:
+    image: apache/fluss:1.0.0
+    command: coordinatorServer
+    depends_on:
+      - zookeeper
+    environment:
+      FLUSS_PROPERTIES: |
+        zookeeper.address: zookeeper:2181
+        bind.listeners: FLUSS://coordinator-server:9123
+        advertised.listeners: FLUSS://coordinator-server:9123
+    ports:
+      - "9123:9123"
+
+  tablet-server:
+    image: apache/fluss:1.0.0
+    command: tabletServer
+    depends_on:
+      - coordinator-server
+    environment:
+      FLUSS_PROPERTIES: |
+        zookeeper.address: zookeeper:2181
+        coordinator.host: coordinator-server
+        coordinator.port: 9123
+        bind.listeners: FLUSS://tablet-server:9123
+        advertised.listeners: FLUSS://tablet-server:9123
+        tablet-server.id: 0
+        data.dir: /tmp/fluss-data
+
+  jobmanager:
+    build: .
+    command: jobmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        taskmanager.numberOfTaskSlots: 4
+    ports:
+      - "8081:8081"
+
+  taskmanager:
+    build: .
+    command: taskmanager
+    depends_on:
+      - jobmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        taskmanager.numberOfTaskSlots: 4
+        taskmanager.memory.process.size: 3g
+
+  sql-gateway:
+    build: .
+    command: /opt/flink/bin/sql-gateway.sh start-foreground
+    depends_on:
+      - jobmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        rest.address: jobmanager
+        rest.port: 8081
+        execution.target: remote
+        execution.checkpointing.interval: 5s
+        restart-strategy.type: fixed-delay
+        restart-strategy.fixed-delay.attempts: 30
+        restart-strategy.fixed-delay.delay: 5s
+        sql-gateway.endpoint.rest.address: 0.0.0.0
+        sql-gateway.endpoint.rest.port: 8083
+    ports:
+      - "8083:8083"
+
+  sql-gateway-batch:
+    build: .
+    command: /opt/flink/bin/sql-gateway.sh start-foreground
+    depends_on:
+      - jobmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        rest.address: jobmanager
+        rest.port: 8081
+        execution.target: remote
+        execution.runtime-mode: batch
+        sql-gateway.endpoint.rest.address: 0.0.0.0
+        sql-gateway.endpoint.rest.port: 8083
+    ports:
+      - "8084:8083"
