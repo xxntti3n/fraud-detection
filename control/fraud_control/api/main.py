@@ -3,7 +3,7 @@ from sqlalchemy.orm import sessionmaker
 
 from ..config import get_settings
 from ..sql_gateway import SqlGateway
-from . import alerts, entities, rules, session, sources
+from . import alerts, entities, ingest, rules, session, sources
 
 
 def create_app(
@@ -12,7 +12,7 @@ def create_app(
     app = FastAPI(title="Fraud Detection Control API")
     app.state.session_factory = session_factory
     app.state.gateway = gateway
-    for module in (session, rules, entities, sources, alerts):
+    for module in (session, rules, entities, sources, alerts, ingest):
         app.include_router(module.router)
     return app
 
