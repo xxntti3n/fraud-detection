@@ -9,6 +9,10 @@ postgres-cdc 3.7.0-2.2). Mọi câu SQL chạy qua SQL Gateway `:18083` bằng `
 `MATCH_RECOGNIZE` (nhỏ → lớn trong 1 phút) chạy được trên bảng này và trả 7 dòng với dữ liệu có cài mẫu gian lận.
 Cùng câu `MATCH_RECOGNIZE` trên bảng PK bị planner từ chối. `accounts` vẫn là bảng PK (dimension).
 
+**Rủi ro còn mở:** bảng log không có upsert, nên chạy lại job ingest mà không có savepoint làm snapshot CDC ghi lại
+toàn bộ dòng cũ (đã đo: 80 → 159 dòng, vẫn 80 `transaction_id` khác nhau). Phải dedupe theo `transaction_id`
+ở DETECT (Task 5) hoặc ở ingest; xem mục "Replay / trùng giao dịch". Vì vậy §8.1 chưa coi là xong hoàn toàn.
+
 ## Jar
 
 Image Flink (`deploy/flink/Dockerfile`) đã có sẵn, không phải thêm gì:
@@ -80,6 +84,32 @@ Hai thử nghiệm phụ để chứng minh vì sao cần cả hai option ở (a
 
 Tức (b) (bảng PK + đọc changelog) không dùng được với `MATCH_RECOGNIZE`; cửa sổ/OVER trên changelog không thử vì (a) đã đủ.
 Hai bảng probe đã `DROP`.
+
+## Replay / trùng giao dịch (đã đo 2026-11-27)
+
+Câu hỏi của review: bảng log không có PK nên mất upsert idempotent; chạy lại ingest có ghi trùng không?
+
+Cách đo: huỷ job ingest (`PATCH /jobs/<id>?mode=cancel`, trạng thái `CANCELED`), nộp lại `00_catalog.sql` + `10_ingest.sql`
+(không savepoint). Slot replication còn nguyên giữa hai lần chạy (`fraud_accounts`, `fraud_transactions` ở trạng thái
+`active=f` sau khi huỷ, `active=t` sau khi nộp lại; không tạo slot mới). Postgres có 79 giao dịch; Fluss đang có 80 dòng
+(dòng bị DELETE ở Postgres khi thử trước đó vẫn nằm trong bảng log, do `skipped.operations=u,d`).
+
+```
+SELECT COUNT(*) AS n, COUNT(DISTINCT transaction_id) AS d FROM fluss.fraud.transactions /*+ OPTIONS(...earliest, latest-offset) */
+-> n = 159, d = 80        (giá trị cuối của changelog COUNT; trước khi nộp lại bảng có n = 80)
+```
+
+Tức là **mỗi lần chạy lại không savepoint, CDC snapshot lại và ghi thêm toàn bộ dòng hiện có của Postgres vào bảng log: 80 → 159 dòng (+79), vẫn 80
+`transaction_id` duy nhất.** Với trùng lặp này `MATCH_RECOGNIZE` sẽ khớp cặp gian lận hai lần (không chạy lại câu
+MATCH sau khi bảng bị nhân đôi; đây là suy luận từ dữ liệu trùng, chưa đo). Bảng PK `accounts` thì idempotent (upsert theo `account_id`).
+
+Hệ quả / yêu cầu: DETECT (Task 5) hoặc ingest phải dedupe theo `transaction_id`. Đề xuất, **chưa kiểm chứng đến khi Task 5 chạy**:
+Flink keep-first dedup trước `MATCH_RECOGNIZE`
+(`ROW_NUMBER() OVER (PARTITION BY transaction_id ORDER BY proc_time) = 1`, cần cột `proc_time` thuộc tính thời gian xử lý).
+Khôi phục từ savepoint/checkpoint thì không snapshot lại, nên rủi ro này chủ yếu ở lần nộp lại "sạch".
+
+Dọn sau khi đo: huỷ job thứ hai, `DROP TABLE fluss.fraud.transactions`, tạo lại bằng `00_catalog.sql`, nộp lại ingest.
+Kết quả: `n = 79, d = 79`, đúng một job ingest `RUNNING`. Không dùng `down -v`, không xoá volume.
 
 ## Chưa kiểm / giới hạn
 
