@@ -228,6 +228,10 @@ services:
         restart-strategy.type: fixed-delay
         restart-strategy.fixed-delay.attempts: 30
         restart-strategy.fixed-delay.delay: 5s
+      # Tool HistoryTool của job AGENT đọc Postgres (chỉ đọc) từ TaskManager.
+      POSTGRES_JDBC_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-fraud}
+      POSTGRES_USER: ${POSTGRES_USER:-fraud}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fraud}
     volumes:
       - flink-checkpoints:/opt/flink/checkpoints
     mem_limit: 1792m
@@ -325,7 +329,8 @@ services:
       - ./litellm/config.yaml:/app/config.yaml:ro
     ports:
       - "${LITELLM_PORT:-4000}:4000"
-    mem_limit: 512m
+    mem_limit: 1200m
+    # 512m bị OOM-kill khi khởi động (đo ở Task 6: ~1GiB lúc khởi động, ~975MiB khi chạy; xem docs/spikes/2026-11-27-flink-agents-run.md)
 
 volumes:
   fluss-remote:

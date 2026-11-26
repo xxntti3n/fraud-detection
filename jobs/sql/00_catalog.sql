@@ -49,3 +49,19 @@ CREATE TABLE IF NOT EXISTS fluss.fraud.candidates (
     'table.datalake.enabled' = 'true',
     'table.datalake.freshness' = '30s'
 );
+
+-- Verdict: kết luận của job AGENT cho một candidate. Bảng log: `verdict_id` = `candidate_id`, nên một lần
+-- DETECT restart (candidate phát lại) cho ra dòng verdict trùng id; Task 7 upsert theo id.
+-- `decision` = fraud | legit | error (error khi LLM trả JSON hỏng, confidence = 0); `reasons` là mảng JSON dạng chuỗi.
+CREATE TABLE IF NOT EXISTS fluss.fraud.verdicts (
+    verdict_id STRING,
+    account_id STRING,
+    decision   STRING,
+    confidence DOUBLE,
+    reasons    STRING,
+    model      STRING,
+    decided_at TIMESTAMP_LTZ(3)
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);

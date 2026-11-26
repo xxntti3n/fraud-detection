@@ -13,10 +13,37 @@
   <artifactId>agent</artifactId>
 
   <dependencies>
-    <!-- Flink Agents 0.3.0 (bản dist cho Flink 2.2 — 2.3 chưa có connector CDC/JDBC): api + chat-model openai + runtime. -->
+    <!-- Flink Agents 0.3.0 dùng artifact mỏng, không dùng flink-agents-dist-flink-2.2 (206MB, bundle fluss-client 0.9.0 +
+         kafka-clients 4.0.0 + SDK cloud). Cluster đã có fluss-flink-2.2 1.0.0 trong /opt/flink/lib; fluss-client 0.9.0 trong jar
+         job sẽ đè lớp của 1.0.0. fluss-client/kafka-clients chỉ dùng cho Action State Store (KHÔNG bật ở đây), log4j/slf4j do Flink cấp. -->
     <dependency>
       <groupId>org.apache.flink</groupId>
-      <artifactId>flink-agents-dist-flink-2.2</artifactId>
+      <artifactId>flink-agents-api</artifactId>
+      <version>${flink-agents.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-agents-plan</artifactId>
+      <version>${flink-agents.version}</version>
+      <exclusions>
+        <exclusion><groupId>org.apache.logging.log4j</groupId><artifactId>log4j-core</artifactId></exclusion>
+        <exclusion><groupId>org.apache.logging.log4j</groupId><artifactId>log4j-slf4j-impl</artifactId></exclusion>
+        <exclusion><groupId>org.apache.logging.log4j</groupId><artifactId>log4j-api</artifactId></exclusion>
+        <exclusion><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId></exclusion>
+      </exclusions>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-agents-runtime</artifactId>
+      <version>${flink-agents.version}</version>
+      <exclusions>
+        <exclusion><groupId>org.apache.kafka</groupId><artifactId>kafka-clients</artifactId></exclusion>
+        <exclusion><groupId>org.apache.fluss</groupId><artifactId>fluss-client</artifactId></exclusion>
+      </exclusions>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-agents-integrations-chat-models-openai</artifactId>
       <version>${flink-agents.version}</version>
     </dependency>
     <dependency>
@@ -43,24 +70,18 @@
       <version>${flink.version}</version>
       <scope>provided</scope>
     </dependency>
-    <!-- Bản test dùng planner + runtime thật để chạy mini-cluster. -->
     <dependency>
-      <groupId>org.apache.flink</groupId>
-      <artifactId>flink-table-planner_2.12</artifactId>
-      <version>${flink.version}</version>
-      <scope>test</scope>
-    </dependency>
-    <dependency>
-      <groupId>org.apache.flink</groupId>
-      <artifactId>flink-table-runtime</artifactId>
-      <version>${flink.version}</version>
-      <scope>test</scope>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-api</artifactId>
+      <version>1.7.36</version>
+      <scope>provided</scope>
     </dependency>
     <dependency>
       <groupId>com.fasterxml.jackson.core</groupId>
       <artifactId>jackson-databind</artifactId>
       <version>${jackson.version}</version>
     </dependency>
+    <!-- Driver Postgres đã nằm trong /opt/flink/lib (Dockerfile); chỉ cần khi biên dịch/test. -->
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>
@@ -105,6 +126,9 @@
                 </filter>
               </filters>
               <transformers>
+                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                  <mainClass>vn.fraud.agent.AgentJob</mainClass>
+                </transformer>
                 <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
               </transformers>
             </configuration>
