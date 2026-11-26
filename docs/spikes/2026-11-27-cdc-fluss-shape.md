@@ -100,8 +100,10 @@ SELECT COUNT(*) AS n, COUNT(DISTINCT transaction_id) AS d FROM fluss.fraud.trans
 ```
 
 Tức là **mỗi lần chạy lại không savepoint, CDC snapshot lại và ghi thêm toàn bộ dòng hiện có của Postgres vào bảng log: 80 → 159 dòng (+79), vẫn 80
-`transaction_id` duy nhất.** Với trùng lặp này `MATCH_RECOGNIZE` sẽ khớp cặp gian lận hai lần (không chạy lại câu
-MATCH sau khi bảng bị nhân đôi; đây là suy luận từ dữ liệu trùng, chưa đo). Bảng PK `accounts` thì idempotent (upsert theo `account_id`).
+`transaction_id` duy nhất.** Câu `MATCH_RECOGNIZE` nhỏ → lớn chạy trên bảng đã nhân đôi (159 dòng) vẫn trả **7 dòng, không phải 14**: mẫu `S L` đòi hai
+dòng liền nhau, nên bản sao `S` đứng trước `L` gốc không tạo thêm khớp (kết quả này phụ thuộc thứ tự/ties của `created_at`,
+không bảo đảm). Tuy vậy các luật khác (đếm/tổng theo cửa sổ, `COUNT` theo account) sẽ bị cộng đôi, và đầu vào
+của Flink Agents sẽ có giao dịch trùng, nên dedupe vẫn bắt buộc. Bảng PK `accounts` thì idempotent (upsert theo `account_id`).
 
 Hệ quả / yêu cầu: DETECT (Task 5) hoặc ingest phải dedupe theo `transaction_id`. Đề xuất, **chưa kiểm chứng đến khi Task 5 chạy**:
 Flink keep-first dedup trước `MATCH_RECOGNIZE`
