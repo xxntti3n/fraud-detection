@@ -33,3 +33,19 @@ CREATE TABLE IF NOT EXISTS fluss.fraud.transactions (
     'table.datalake.enabled' = 'true',
     'table.datalake.freshness' = '30s'
 );
+
+-- Candidate: ca nghi ngờ do luật DETECT sinh ra. Bảng log (không khai PRIMARY KEY) vì Flink Agents
+-- `fromTable` cần đầu vào insert-only. `candidate_id` = hash(rule, account_id, giao dịch kích hoạt),
+-- nên cùng một trigger luôn ra cùng id; chặng sau (Task 6/7) upsert theo id là lớp chống trùng thứ hai.
+-- `evidence` là JSON dạng chuỗi.
+CREATE TABLE IF NOT EXISTS fluss.fraud.candidates (
+    candidate_id STRING,
+    rule         STRING,
+    account_id   STRING,
+    account_name STRING,
+    evidence     STRING,
+    detected_at  TIMESTAMP_LTZ(3)
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);

@@ -31,3 +31,18 @@ def test_split_keeps_semicolons_in_strings_comments_and_statement_set():
     assert out[2].startswith("EXECUTE STATEMENT SET") and out[2].endswith("END")
     assert out[2].count("INSERT INTO") == 2
     assert out[3] == "SELECT 1"
+
+
+def test_read_sql_expands_includes_and_build_env_precedence(tmp_path):
+    from scripts.run_sql import build_env, read_sql
+
+    (tmp_path / "rules").mkdir()
+    (tmp_path / "rules" / "r.sql").write_text("SELECT ${BURST_MIN_COUNT};\n")
+    main = tmp_path / "main.sql"
+    main.write_text("--@include rules/r.sql\nSELECT 2;\n")
+    text = read_sql(main)
+    assert "SELECT ${BURST_MIN_COUNT};" in text and "SELECT 2;" in text and "@include" not in text
+
+    # mặc định từ params.env; môi trường ghi đè
+    assert build_env({})["BURST_MIN_COUNT"] == "5"
+    assert build_env({"BURST_MIN_COUNT": "9"})["BURST_MIN_COUNT"] == "9"

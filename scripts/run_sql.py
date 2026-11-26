@@ -6,6 +6,10 @@ Biến `${NAME}` trong SQL được thay từ môi trường; `deploy/.env` đư
 (biến đã đặt sẵn trong shell thắng). Thiếu biến thì dừng, không đoán giá trị.
 
     python3 scripts/run_sql.py jobs/sql/00_catalog.sql jobs/sql/10_ingest.sql
+    python3 scripts/run_sql.py jobs/sql/00_catalog.sql jobs/sql/20_detect.sql
+
+Thứ tự ưu tiên của biến: môi trường shell > deploy/.env > jobs/sql/params.env (mặc định tham số luật).
+Dòng `--@include <đường dẫn tương đối file hiện tại>` được thay bằng nội dung file đó trước khi tách statement.
     python3 scripts/run_sql.py -e "SELECT COUNT(*) FROM fluss.fraud.transactions /*+ OPTIONS('scan.startup.mode'='earliest','scan.bounded.mode'='latest-offset') */"
 """
 
@@ -20,7 +24,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional
+from typing import Dict, Iterator, List, Optional, Tuple
 
 # Cổng host của SQL Gateway (GATEWAY_PORT trong deploy/.env); đổi bằng --url hoặc SQL_GATEWAY_URL.
 DEFAULT_GATEWAY_URL = "http://localhost:18083"
@@ -31,6 +35,9 @@ POLL_INTERVAL_S = 0.5
 HTTP_TIMEOUT_S = 60.0
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _ENV_FILE = _REPO_ROOT / "deploy" / ".env"
+# Mặc định của các tham số luật (ngưỡng, kích thước cửa sổ, TTL); nơi duy nhất khai báo giá trị mặc định.
+_PARAMS_FILE = _REPO_ROOT / "jobs" / "sql" / "params.env"
+_INCLUDE = re.compile(r"^[ \t]*--@include[ \t]+(\S+)[ \t]*$", re.MULTILINE)
 _VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
@@ -107,6 +114,26 @@ def load_env_file(path: Path) -> Dict[str, str]:
     return out
 
 
+def build_env(environ: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """params.env (mặc định) < deploy/.env < môi trường: biến đặt sẵn trong shell thắng."""
+    env = dict(load_env_file(_PARAMS_FILE))
+    env.update(load_env_file(_ENV_FILE))
+    env.update(os.environ if environ is None else environ)
+    return env
+
+
+def read_sql(path: Path, _seen: Tuple[Path, ...] = ()) -> str:
+    """Đọc file SQL, mở rộng `--@include` (đệ quy, chặn vòng lặp)."""
+    path = path.resolve()
+    if path in _seen:
+        raise SystemExit("--@include vòng lặp tại %s" % path)
+
+    def repl(m: "re.Match[str]") -> str:
+        return read_sql(path.parent / m.group(1), _seen + (path,))
+
+    return _INCLUDE.sub(repl, path.read_text(encoding="utf-8"))
+
+
 class Gateway:
     def __init__(self, base_url: str) -> None:
         self.base = base_url.rstrip("/")
@@ -173,9 +200,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="giây chờ kết quả mỗi statement")
     args = ap.parse_args(argv)
 
-    env = dict(load_env_file(_ENV_FILE))
-    env.update(os.environ)
-    sources = [Path(f).read_text(encoding="utf-8") for f in args.files] + list(args.execute)
+    env = build_env()
+    sources = [read_sql(Path(f)) for f in args.files] + list(args.execute)
     if not sources:
         ap.error("cần ít nhất một file hoặc -e")
     # Tách trước, thay biến sau: bản in ra console là bản chưa thay, không lộ credential.
