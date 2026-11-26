@@ -133,7 +133,10 @@ def generate_batch(
     if not 0.0 <= fraud_ratio <= 1.0:
         raise ValueError("fraud_ratio phải trong [0, 1]")
 
-    pair_count = max(1, round(len(accounts) * fraud_ratio))
+    pair_count = round(len(accounts) * fraud_ratio)
+    if fraud_ratio > 0:
+        # Batch có fraud phải có ít nhất một cặp để đo recall; ratio 0 thì không.
+        pair_count = max(1, pair_count)
     pair_count = min(pair_count, batch_size // 2)
 
     transactions: list[Transaction] = []
@@ -306,7 +309,10 @@ def main(argv: list[str] | None = None) -> int:
     emitted = 0
     while args.count == 0 or emitted < args.count:
         batch = generate_batch(
-            rng, now, account_ids, fraud_ratio=args.fraud_ratio
+            rng,
+            datetime.now(timezone.utc),
+            account_ids,
+            fraud_ratio=args.fraud_ratio,
         )
         if args.count:
             batch = batch[: args.count - emitted]

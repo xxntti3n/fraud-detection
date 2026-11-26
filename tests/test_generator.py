@@ -49,3 +49,12 @@ def test_generate_batch_deterministic() -> None:
     assert first == second
     # transaction_id là PK của shop.transactions: trùng khoá sẽ nuốt dòng khi upsert.
     assert len({transaction.transaction_id for transaction in first}) == len(first)
+
+
+def test_generate_batch_zero_fraud_ratio_has_no_fraud_rows() -> None:
+    transactions = generate_batch(
+        random.Random(1), NOW, ACCOUNTS, fraud_ratio=0.0
+    )
+
+    assert len(transactions) == 200
+    assert not any(transaction.is_fraud for transaction in transactions)
