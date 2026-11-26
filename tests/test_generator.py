@@ -15,6 +15,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.generator import (  # noqa: E402
+    EVENT_JITTER_MS,
     LARGE_AMOUNT,
     SMALL_AMOUNT,
     generate_batch,
@@ -58,3 +59,12 @@ def test_generate_batch_zero_fraud_ratio_has_no_fraud_rows() -> None:
 
     assert len(transactions) == 200
     assert not any(transaction.is_fraud for transaction in transactions)
+
+def test_generate_batch_created_at_stays_within_watermark_delay() -> None:
+    """created_at ≈ now trong EVENT_JITTER_MS (< watermark 5s) để stream sống không bị luật coi là trễ."""
+    transactions = generate_batch(random.Random(1), NOW, ACCOUNTS)
+
+    assert EVENT_JITTER_MS < 5000
+    for transaction in transactions:
+        age_ms = (NOW - transaction.created_at).total_seconds() * 1000
+        assert 0 <= age_ms <= EVENT_JITTER_MS

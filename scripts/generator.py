@@ -6,8 +6,12 @@ Postgres là nguồn duy nhất; Flink CDC đọc thay đổi qua publication
 có `psycopg` nên script ghi bằng `psql` qua `docker compose exec`.
 
 Mẫu gian lận có nhãn: một giao dịch nhỏ (< `SMALL_AMOUNT`) rồi một giao dịch
-lớn (> `LARGE_AMOUNT`) trên cùng account, cách nhau dưới 60 giây. Nhãn
+lớn (> `LARGE_AMOUNT`) trên cùng account, cách nhau dưới `EVENT_JITTER_MS`. Nhãn
 `Transaction.is_fraud` chỉ dùng để đo recall ở test Task 5, KHÔNG ghi vào DB.
+
+Thời gian sự kiện: `created_at` của mỗi giao dịch nằm trong [now - EVENT_JITTER_MS, now].
+Job DETECT dùng event time với watermark `created_at - 5s` (jobs/sql/00_catalog.sql), nên độ lệch
+phải nhỏ hơn 5s thì dữ liệu của stream sống không bị coi là trễ và bị luật bỏ qua.
 
 Cùng seed cho cùng `transaction_id`; chạy lại upsert theo PK nên số dòng không
 tăng khi dữ liệu không đổi.
@@ -37,6 +41,9 @@ DEFAULT_RATE = 10.0
 # Tỉ lệ account nhận một cặp gian lận trong mỗi batch.
 DEFAULT_FRAUD_RATIO = 0.05
 FRAUD_LABEL = True
+# Độ lệch tối đa của created_at so với `now` (ms). Phải nhỏ hơn watermark delay của bảng
+# fluss.fraud.transactions (5s, jobs/sql/00_catalog.sql); cặp gian lận cũng nằm trọn trong khoảng này.
+EVENT_JITTER_MS = 2000
 
 MIN_AMOUNT = 1
 MAX_FRAUD_AMOUNT = LARGE_AMOUNT * 2
@@ -120,7 +127,7 @@ def generate_batch(
     batch_size: int = BATCH_SIZE,
     fraud_ratio: float = DEFAULT_FRAUD_RATIO,
 ) -> list[Transaction]:
-    """Sinh `batch_size` giao dịch, trong đó có các cặp gian lận được gắn nhãn.
+    """Sinh `batch_size` giao dịch (created_at trong [now - EVENT_JITTER_MS, now]), gồm các cặp gian lận có nhãn.
 
     Ba tham số đầu là interface cố định (brief Task 2). `batch_size` và
     `fraud_ratio` là keyword-only có default để CLI truyền `--fraud-ratio`
@@ -137,13 +144,13 @@ def generate_batch(
     if fraud_ratio > 0:
         # Batch có fraud phải có ít nhất một cặp để đo recall; ratio 0 thì không.
         pair_count = max(1, pair_count)
-    pair_count = min(pair_count, batch_size // 2)
+    pair_count = min(pair_count, batch_size // 2, len(accounts))
 
     transactions: list[Transaction] = []
-    for _ in range(pair_count):
-        account_id = rng.choice(accounts)
-        # Đặt cặp trong quá khứ để giao dịch lớn không vượt quá `now`.
-        small_at = now - timedelta(seconds=rng.randint(60, 3600))
+    # Mỗi cặp một account riêng: hai cặp xen kẽ trên cùng account làm MATCH_RECOGNIZE bỏ sót cặp.
+    for account_id in rng.sample(accounts, pair_count):
+        gap_ms = rng.randint(1, EVENT_JITTER_MS)
+        small_at = now - timedelta(milliseconds=rng.randint(gap_ms, EVENT_JITTER_MS))
         small = _make_transaction(
             rng,
             account_id,
@@ -155,7 +162,7 @@ def generate_batch(
             rng,
             account_id,
             _amount(rng, LARGE_AMOUNT + 1, MAX_FRAUD_AMOUNT),
-            small_at + timedelta(seconds=rng.randint(1, 59)),
+            small_at + timedelta(milliseconds=gap_ms),
             is_fraud=FRAUD_LABEL,
         )
         transactions.extend((small, large))
@@ -166,7 +173,7 @@ def generate_batch(
                 rng,
                 rng.choice(accounts),
                 _amount(rng, MIN_NORMAL_AMOUNT, MAX_NORMAL_AMOUNT),
-                now - timedelta(seconds=rng.randint(0, 3600)),
+                now - timedelta(milliseconds=rng.randint(0, EVENT_JITTER_MS)),
             )
         )
     return transactions

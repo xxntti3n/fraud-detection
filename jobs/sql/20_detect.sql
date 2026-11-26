@@ -10,9 +10,9 @@ SET 'table.exec.state.ttl' = '${DEDUP_STATE_TTL}';
 -- Bảng log không upsert; ingest nộp lại không savepoint ghi trùng mọi dòng (spike cdc-fluss-shape).
 -- Keep-first theo thuộc tính thời gian (created_at, ASC) -> planner chọn Deduplicate(FirstRow, ROWTIME)
 -- và giữ luồng append-only, nên MATCH_RECOGNIZE/cửa sổ vẫn nhận được đầu vào.
--- scan.startup.mode=earliest: đọc log Fluss từ đầu. Mặc định (full) trên bảng bật datalake sẽ đọc lai
--- Iceberg + log, cần credential S3 phía Flink (lỗi "Unable to load credentials ... Failed to generate hybrid
--- lake fluss splits"); xem docs/spikes/2026-11-27-detect-rules.md.
+-- WORKAROUND(đọc lai Iceberg+log của bảng datalake cần credential S3 phía Flink, lỗi "Unable to load credentials
+-- ... Failed to generate hybrid lake fluss splits"; bỏ khi Flink có credential S3 cho Lakekeeper/MinIO):
+-- scan.startup.mode=earliest đọc log Fluss từ đầu thay vì mặc định (full). Chi tiết: docs/spikes/2026-11-27-detect-rules.md.
 CREATE TEMPORARY VIEW tx_dedup AS
 SELECT transaction_id, account_id, amount, merchant, country, created_at
 FROM (

@@ -62,7 +62,7 @@ Tức DETECT khởi động lại **ghi lại toàn bộ candidate cũ** (cùng 
 Giảm thiểu:
 
 1. `candidate_id = MD5(CONCAT_WS('|', rule, account_id, <khoá trigger>))`: với `small_then_large` khoá trigger là `transaction_id` của giao dịch lớn (cùng trigger -> cùng id, bất kể replay hay restart);
-   với `burst_count` là `window_start` của cửa sổ HOP. Task 6/7 phải **upsert/dedupe theo `candidate_id`** đây là lớp chặn thứ hai (**yêu cầu của Task 6/7, chưa làm**).
+   với `burst_count` là `transaction_id` của giao dịch làm số đếm chạm đúng `BURST_MIN_COUNT` (không có timestamp ép STRING nên id không phụ thuộc `table.local-time-zone`). Task 6/7 phải **upsert/dedupe theo `candidate_id`** đây là lớp chặn thứ hai (**yêu cầu của Task 6/7, chưa làm**).
 2. Chạy lại từ savepoint/checkpoint thì không đọc lại từ đầu (checkpoint đã bật 10s). Chưa thử restore từ savepoint: **unverified**.
 
 Quyết định: `candidates` giữ là **bảng log**, không PK (spec: Flink Agents `fromTable` cần đầu vào insert-only; ràng buộc trong brief).
@@ -82,7 +82,7 @@ Lưu ý: dedup **không** được dùng chung giữa hai nhánh: có hai operat
 ## Tham số hoá ngưỡng
 
 Mặc định ở **một chỗ**: `jobs/sql/params.env` (`SMALL_AMOUNT_MAX=1000`, `LARGE_AMOUNT_MIN=5000000`, `SMALL_THEN_LARGE_WITHIN_SECONDS=60`,
-`BURST_MIN_COUNT=5`, `BURST_WINDOW_SIZE_SECONDS=60`, `BURST_WINDOW_SLIDE_SECONDS=30`, `DEDUP_STATE_TTL=1 h`). Hai số tiền khớp `SMALL_AMOUNT`/`LARGE_AMOUNT` của `scripts/generator.py`
+`BURST_MIN_COUNT=5`, `BURST_WINDOW_SIZE_SECONDS=60`, `DEDUP_STATE_TTL=1 h`). Hai số tiền khớp `SMALL_AMOUNT`/`LARGE_AMOUNT` của `scripts/generator.py`
 (không import được từ SQL; nếu đổi một nơi phải đổi nơi kia, **không có kiểm tự động**). `scripts/run_sql.py` nạp thứ tự: `params.env` < `deploy/.env` < môi trường shell, thay `${VAR}` trong SQL;
 thiếu biến thì dừng. Thêm `--@include <file>` (đường dẫn tương đối file hiện tại) để `20_detect.sql` gom các file trong `rules/` vào một statement set.
 
@@ -103,15 +103,24 @@ TM ~923MiB/1.75G, gateway ~553MiB/1G, JM ~646MiB/1.25G; máy ảo `free` còn ~4
 
 ## Đã kiểm bằng test (`tests/test_detect_e2e.py`, cần stack chạy + DETECT RUNNING)
 
-- `test_labeled_fraud_becomes_candidate`: cặp gian lận gắn nhãn của `generate_batch` (seed theo thời gian, id tiền tố `t5-<epoch>-`) -> candidate `small_then_large`, trigger = giao dịch lớn, `account_name` điền từ lookup.
+- `test_labeled_fraud_becomes_candidate`: cặp gian lận gắn nhãn của `generate_batch` **nguyên bản, không sửa created_at** (seed theo thời gian, account tiền tố `t5-<epoch>-`) -> candidate `small_then_large`, trigger = giao dịch lớn, `account_name` điền từ lookup.
 - `test_no_duplicate_candidate_on_replay`: INSERT lại chính các dòng trong Fluss log (phương pháp an toàn, không đụng Postgres PK) -> đúng 1 candidate, không đếm đôi.
 - `test_unknown_account_still_emits`: account không có trong `accounts` -> candidate với `account_name = ''` (COALESCE).
-- `test_burst_count_candidate`: `BURST_MIN_COUNT` giao dịch trong vài giây -> candidate `burst_count`.
+- `test_burst_count_one_candidate_per_burst`: `BURST_MIN_COUNT + 3` giao dịch trong ~2s (đợt này nằm trong hai cửa sổ HOP 60s/30s chồng nhau) -> đúng 1 candidate, trigger là giao dịch thứ `BURST_MIN_COUNT`.
+- `test_same_transaction_never_two_candidates_per_rule`: không có hai candidate cùng (rule, giao dịch trigger).
+
+### Thiết kế `burst_count` và candidate_id (fix round 1)
+
+Bản đầu dùng HOP + `window_start`: đợt burst rơi vào hai cửa sổ chồng nhau cho hai candidate khác id, và `CAST(window_start AS STRING)` phụ thuộc `table.local-time-zone` (đổi timezone gateway sẽ đổi mọi id khi nộp lại, phá upsert phía sau).
+Nay dùng `COUNT(*) OVER (PARTITION BY account_id ORDER BY created_at RANGE BETWEEN INTERVAL '<size>' SECOND PRECEDING AND CURRENT ROW)` và chỉ giữ dòng có số đếm đúng `BURST_MIN_COUNT`:
+mỗi giao dịch có đúng một số đếm nên một đợt burst ra một candidate, `candidate_id` = MD5(rule, account_id, transaction_id của trigger). HOP và `BURST_WINDOW_SLIDE_SECONDS` bị bỏ.
+Giới hạn còn lại (suy luận từ ngữ nghĩa RANGE, chưa đo): hai giao dịch cùng một mili-giây của cùng account là peer nên nhận cùng số đếm; nếu số đếm nhảy qua `BURST_MIN_COUNT` đúng ở cặp đó thì bỏ sót, nếu chạm đúng thì ra hai candidate (hai trigger khác nhau). Đợt burst kéo dài (số đếm vượt rồi tụt dưới ngưỡng rồi lên lại) ra candidate mới mỗi lần chạm ngưỡng: đúng ý nghĩa "một đợt mới".
+Giao dịch trễ (dưới watermark) bị bỏ như các luật event-time khác.
 
 ## Chưa kiểm / giới hạn
 
-- Hai cửa sổ HOP chồng nhau (size 60s, slide 30s): một đợt burst rơi vào hai cửa sổ liên tiếp cho hai candidate (`window_start` khác nhau). Cố ý (không dedupe theo account); chưa đo tần suất.
-- Dữ liệu đến trễ hơn watermark (5s) bị cả hai luật bỏ qua (mặc định của event-time). Test phải chèn đúng thứ tự `created_at` tăng dần; generator gán `created_at` ngẫu nhiên trong 1 giờ trước `now`, nên **suy luận (chưa đo trên dữ liệu thật): giao dịch generator của batch sau có thể trễ hơn watermark và bị luật bỏ qua**. Việc này ảnh hưởng chất lượng phát hiện thật: cần quyết định (spec/Task sau) về allowed lateness hoặc về cách generator gán thời gian.
+- Dữ liệu đến trễ hơn watermark (5s) bị cả hai luật bỏ qua (mặc định của event-time). Đã xử lý ở nguồn: generator (`EVENT_JITTER_MS=2000`) gán `created_at` trong [now - 2s, now] nên stream sống không bị coi là trễ; test e2e dùng đầu ra nguyên bản của nó. Dữ liệu cũ nạp lại (backfill) từ nguồn khác vẫn sẽ bị bỏ: chưa có chế độ backfill vì chưa có nhu cầu.
+- Test e2e dọn dòng Postgres của nó ở cuối module (giao dịch + account tiền tố `t5-<epoch>-`) nhưng bảng log Fluss không xoá được dòng: mỗi lần chạy để lại ~40 dòng `transactions` và vài candidate dưới tiền tố `t5-` (tiering đẩy tiếp sang Iceberg). Chặng sau (Task 6) phải lọc bỏ tiền tố `t5-`.
 - `small_then_large` dùng `PATTERN (S X*? L)` (reluctant, cho phép giao dịch khác xen giữa) còn Task 3 dùng `S L`. Mình chọn `X*?` vì bộ sinh dữ liệu chèn giao dịch thường của cùng account giữa cặp; **chưa đo** số khớp hai mẫu trên cùng dữ liệu, và chưa kiểm khẳng định rằng `S L` bỏ sót cặp bị chen (suy luận từ ngữ nghĩa mẫu, unverified).
 - Restore từ savepoint, retention log Fluss, và đọc hybrid (lake + log) từ Flink: unverified.
 - Exactly-once của sink candidates: chưa đo.

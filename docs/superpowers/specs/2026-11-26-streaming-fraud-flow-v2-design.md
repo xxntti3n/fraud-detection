@@ -57,7 +57,7 @@ Fluss  fluss.fraud.verdicts    bảng log             ← decision, confidence, 
   dùng `WITHIN`); cửa sổ TUMBLE/HOP cho đếm/tổng. Làm giàu bằng lookup join
   `FOR SYSTEM_TIME AS OF proc_time` vào `fluss.fraud.accounts` (mẫu của blog Fluss, thay cache ngoài).
   Kết quả ghi `fluss.fraud.candidates` là **bảng log**, vì Flink Agents `fromTable` yêu cầu đầu vào insert-only.
-  **Đã chạy (2026-11-27):** dedup keep-first `ROW_NUMBER() OVER (PARTITION BY transaction_id ORDER BY created_at ASC) = 1` giữ luồng append-only (plan: `Deduplicate(keep=[FirstRow], ... outputInsertOnly=[true])`), nên `MATCH_RECOGNIZE` và HOP nhận được. `candidate_id` = MD5(rule, account_id, giao dịch kích hoạt); nộp lại DETECT không state ghi lại candidate cũ (đo: 41 -> 84 dòng, id không đổi), nên chặng sau phải upsert theo `candidate_id`. Chi tiết: `docs/spikes/2026-11-27-detect-rules.md`.
+  **Đã chạy (2026-11-27):** dedup keep-first `ROW_NUMBER() OVER (PARTITION BY transaction_id ORDER BY created_at ASC) = 1` giữ luồng append-only (plan: `Deduplicate(keep=[FirstRow], ... outputInsertOnly=[true])`), nên `MATCH_RECOGNIZE` và HOP nhận được. `candidate_id` = MD5(rule, account_id, `transaction_id` của giao dịch kích hoạt; không dùng timestamp ép STRING); nộp lại DETECT không state ghi lại candidate cũ (đo: 41 -> 84 dòng, id không đổi), nên chặng sau phải upsert theo `candidate_id`. Chi tiết: `docs/spikes/2026-11-27-detect-rules.md`.
 - **AGENT**: `AgentsExecutionEnvironment.fromTable(candidates, keySelector).apply(agent).toTable(schema)`.
   Agent là `ReActAgent` có `output_schema` (decision, confidence, reasons). Tool là static method
   `@Tool` tra lịch sử giao dịch của account. Gọi LLM là async (mặc định của action chat/tool).
@@ -73,7 +73,7 @@ Fluss  fluss.fraud.verdicts    bảng log             ← decision, confidence, 
 
 ## 5. Luật
 
-Mỗi luật là một câu SQL trong `jobs/sql/rules/`, chạy chung trong một job DETECT (statement set). Ngưỡng và kích thước cửa sổ là tham số có tên (`jobs/sql/params.env`, ghi đè bằng `deploy/.env` hoặc shell), không hardcode trong SQL. Luật hiện có: `small_then_large` (`MATCH_RECOGNIZE`), `burst_count` (HOP).
+Mỗi luật là một câu SQL trong `jobs/sql/rules/`, chạy chung trong một job DETECT (statement set). Ngưỡng và kích thước cửa sổ là tham số có tên (`jobs/sql/params.env`, ghi đè bằng `deploy/.env` hoặc shell), không hardcode trong SQL. Luật hiện có: `small_then_large` (`MATCH_RECOGNIZE`), `burst_count` (`COUNT(*) OVER` RANGE trượt theo event time; trigger là giao dịch thứ `BURST_MIN_COUNT` trong cửa sổ, nên một đợt burst ra một candidate; bỏ HOP vì cửa sổ chồng nhau cho hai candidate cho cùng một đợt). Giới hạn còn lại (hai giao dịch cùng mili-giây chạm ngưỡng): xem spike `docs/spikes/2026-11-27-detect-rules.md`.
 Thêm luật = thêm một câu SQL, deploy lại job. Form luật của UI (nếu giữ) sinh ra câu SQL này; chi tiết
 để spec UI. Hệ quả: luật tuỳ ý trong khả năng của Flink SQL, không bị giới hạn bởi danh mục đặc trưng.
 

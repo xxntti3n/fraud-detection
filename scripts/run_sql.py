@@ -7,10 +7,10 @@ Biến `${NAME}` trong SQL được thay từ môi trường; `deploy/.env` đư
 
     python3 scripts/run_sql.py jobs/sql/00_catalog.sql jobs/sql/10_ingest.sql
     python3 scripts/run_sql.py jobs/sql/00_catalog.sql jobs/sql/20_detect.sql
+    python3 scripts/run_sql.py -e "SELECT COUNT(*) FROM fluss.fraud.transactions /*+ OPTIONS('scan.startup.mode'='earliest','scan.bounded.mode'='latest-offset') */"
 
 Thứ tự ưu tiên của biến: môi trường shell > deploy/.env > jobs/sql/params.env (mặc định tham số luật).
 Dòng `--@include <đường dẫn tương đối file hiện tại>` được thay bằng nội dung file đó trước khi tách statement.
-    python3 scripts/run_sql.py -e "SELECT COUNT(*) FROM fluss.fraud.transactions /*+ OPTIONS('scan.startup.mode'='earliest','scan.bounded.mode'='latest-offset') */"
 """
 
 from __future__ import annotations
