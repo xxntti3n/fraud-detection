@@ -1,0 +1,16 @@
+# LiteLLM là cổng AI duy nhất của agent (Job C). Model khai báo ở đây, không ở trong job.
+# api_base trỏ tới máy host vì 9router chạy ngoài compose network (127.0.0.1:20128 trên host).
+# Đổi model: sửa `model` rồi `docker compose restart litellm` — không build lại job.
+model_list:
+  - model_name: fraud-judge
+    litellm_params:
+      model: openai/ocg/glm-5.3
+      api_base: http://host.docker.internal:20128/v1
+      api_key: os.environ/NINEROUTER_API_KEY
+
+litellm_settings:
+  drop_params: true
+  request_timeout: 60
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

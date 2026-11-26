@@ -13,10 +13,10 @@
   <artifactId>agent</artifactId>
 
   <dependencies>
-    <!-- Flink Agents 0.4 (bản dist cho Flink 2.3): api + chat-model openai + runtime. -->
+    <!-- Flink Agents 0.3.0 (bản dist cho Flink 2.2 — 2.3 chưa có connector CDC/JDBC): api + chat-model openai + runtime. -->
     <dependency>
       <groupId>org.apache.flink</groupId>
-      <artifactId>flink-agents-dist-flink-2.3</artifactId>
+      <artifactId>flink-agents-dist-flink-2.2</artifactId>
       <version>${flink-agents.version}</version>
     </dependency>
     <dependency>

@@ -1,0 +1,124 @@
+# Fraud detection v2 — flow streaming (thay flow v1)
+
+Trạng thái: **DRAFT v2, chờ duyệt**. Thay phần data plane của `2026-11-25-fraud-detection-design.md`.
+UI làm lại ở spec riêng sau khi flow này được duyệt.
+
+Bản trước của file này tự bịa nhiều phần (job FEATURES, làn "screen"). Bản này bỏ chúng và chỉ
+dùng mẫu có trong tài liệu/blog, ghi rõ nguồn ở §7.
+
+## 1. Ý định
+
+Phát hiện gian lận giao dịch gần thời gian thực, dùng đủ 5 thành phần, mỗi thành phần một việc thật:
+Flink CDC (đưa dữ liệu vào), Fluss (kho nóng), Flink (phát hiện), Flink Agents (kết luận ca nghi ngờ),
+Iceberg (kho lâu dài, do Fluss tự đẩy sang).
+
+## 2. Mục tiêu / không mục tiêu
+
+Mục tiêu
+- Dữ liệu vào bằng CDC từ DB nghiệp vụ, không qua bảng trung gian.
+- Fluss là nơi duy nhất mình ghi; Iceberg do tiering của Fluss cập nhật, code của mình không ghi Iceberg.
+- Agent chỉ nhận ca đã qua bộ lọc rẻ (luật), không nhận mọi giao dịch.
+- Quyết định cuối do code cố định, LLM không tự đóng/mở alert.
+- Chạy trong Colima 6GiB.
+
+Không mục tiêu: chặn giao dịch đồng bộ; huấn luyện ML; webhook ingest.
+Anti-goal: thêm thành phần/bước chỉ để đủ tên công nghệ.
+
+## 3. Flow
+
+```
+Postgres: transactions, accounts   (+ bộ sinh dữ liệu giả)
+   │ Flink CDC (postgres-cdc)
+   ▼
+Fluss
+  ods.accounts      bảng PK (account_id)        ← dimension
+  ods.transactions  bảng giao dịch               ← xem §8 mục 1
+   │
+   ▼  Job DETECT (Flink SQL)
+   luật (MATCH_RECOGNIZE / cửa sổ)  →  lookup join ods.accounts
+   │
+   ▼
+Fluss  dwd.candidates  bảng log (chỉ thêm)  ← ca nghi ngờ + bằng chứng
+   │
+   ▼  Job AGENT (Flink Agents, Java)
+   keyed theo account_id, ReAct + tool tra lịch sử + output schema
+   │
+   ▼
+Fluss  dwd.verdicts    bảng log             ← decision, confidence, reasons
+   │
+   ├─ Fluss tiering (table.datalake.enabled) ─▶ Iceberg (candidates, verdicts, transactions)
+   └─ Job SINK (Flink SQL, ngưỡng cố định) ─▶ Postgres `alerts` ─▶ UI
+```
+
+## 4. Mỗi chặng (và căn cứ)
+
+- **CDC → Fluss**: `postgres-cdc` (SQL source) ghi vào Fluss. Dimension là bảng PK.
+- **DETECT**: luật là câu SQL. `MATCH_RECOGNIZE` cho chuỗi (vd. giao dịch nhỏ rồi lớn trong 1 phút,
+  dùng `WITHIN`); cửa sổ TUMBLE/HOP cho đếm/tổng. Làm giàu bằng lookup join
+  `FOR SYSTEM_TIME AS OF proc_time` vào `ods.accounts` (mẫu của blog Fluss, thay cache ngoài).
+  Kết quả ghi `dwd.candidates` là **bảng log**, vì Flink Agents `fromTable` yêu cầu đầu vào insert-only.
+- **AGENT**: `AgentsExecutionEnvironment.fromTable(candidates, keySelector).apply(agent).toTable(schema)`.
+  Agent là `ReActAgent` có `output_schema` (decision, confidence, reasons). Tool là static method
+  `@Tool` tra lịch sử giao dịch của account. Gọi LLM là async (mặc định của action chat/tool).
+- **Độ tin cậy**: bật checkpoint exactly-once. Action State Store (Fluss, mỗi operator một bảng riêng)
+  là tuỳ chọn; v2 đầu tiên **không bật** (chấp nhận gọi LLM lặp khi recovery), ghi rõ trong runbook.
+- **Verdict → alert**: ngưỡng cố định (cấu hình, không hardcode) quyết định `alert` / `review` / `dismiss`.
+- **Iceberg**: `table.datalake.enabled=true` trên các bảng cần lưu; coordinator cấu hình
+  `datalake.format=iceberg`, `datalake.iceberg.type=rest`, warehouse/uri trỏ Lakekeeper + Silo.
+  Tiering là job Flink riêng của Fluss (`fluss-flink-tiering`), mặc định freshness 3 phút.
+
+## 5. Luật
+
+Mỗi luật là một câu SQL trong `jobs/sql/rules/`, chạy chung trong một job DETECT (statement set).
+Thêm luật = thêm một câu SQL, deploy lại job. Form luật của UI (nếu giữ) sinh ra câu SQL này; chi tiết
+để spec UI. Hệ quả: luật tuỳ ý trong khả năng của Flink SQL, không bị giới hạn bởi danh mục đặc trưng.
+
+## 6. Approaches đã cân nhắc
+
+| | Ý | Được | Mất |
+|-|-|-|-|
+| A | Giữ v1 (webhook → Postgres → CDC → Fluss, mỗi luật một job, Job A ghi tay Iceberg) | Không phải làm lại | Chặng thừa, ghi đôi vào lake, nhiều job đọc lại nguồn |
+| **B** | **CDC → Fluss → DETECT (SQL) → candidates → AGENT → verdicts; Iceberg bằng tiering (khuyến nghị)** | Khớp mẫu của blog Fluss + AWS CEP→agent; ít bộ phận; không ghi Iceberg bằng tay | Cần xác minh các điểm ở §8 |
+| C | Thêm tầng đặc trưng dùng chung + làn sàng lọc cho agent (bản nháp trước) | Agent bắt được ca luật bỏ sót | Tự chế, không có tài liệu nào mô tả; thêm job và state |
+
+Chọn B. Đây là lựa chọn của tôi, chưa được bạn xác nhận.
+
+## 7. Nguồn (đã đọc 2026-11-26)
+
+- Fluss fraud blog: https://fluss.apache.org/blog/fluss_fraud_detection/ (log table giao dịch, PK table dimension,
+  lookup join, bảng fraud có `table.datalake.enabled`, Iceberg REST).
+- Fluss tiering part 1: https://fluss.apache.org/blog/fluss-tiering-service-deep-dive-part1/ (job Flink không state,
+  commit nguyên tử mỗi vòng, lag lake ≥ freshness + thời gian một vòng).
+- AWS, CEP + Flink Agents: https://builder.aws.com/content/39iEDP7GmLo1PuIed1DJ7CGarXi/when-your-stream-processing-pipeline-can-think-apache-flink-agents-aws
+  (CEP lọc ~1%, agent trả VERDICT/CONFIDENCE/REASON; bài demo, không có code, không có số đánh giá).
+- Repo tham khảo: https://github.com/tomjenningss/real-time-fraud-detection (luật quyết định trước, LLM chạy sau và
+  không được duyệt thanh toán, chính sách cuối là code cố định, có trần ngân sách).
+- Flink Agents docs (apache/flink-agents, `docs/content`): actions, tool use, structured output,
+  consistency, best practices, configuration. Flink SQL docs (apache/flink): match_recognize, window TVF,
+  over, joins.
+- Phiên bản: Flink 2.2.1, Fluss 1.0.0, Flink CDC 3.7.0, Flink Agents 0.3.0 (bản 0.x, API còn thử nghiệm).
+- Paper: SR-Fraud (arXiv 2609.27287) chỉ mới đọc phần tóm tắt, **chưa đọc kỹ**; không dùng làm căn cứ thiết kế.
+
+## 8. Chưa kiểm chứng — spike trước khi làm
+
+1. **Giao dịch vào Fluss là bảng log hay PK?** `MATCH_RECOGNIZE` chỉ nhận đầu vào append-only. Nguồn
+   `postgres-cdc` phát changelog; sink vào bảng PK thì đọc ra lại là changelog. Cần thử: (a) bảng log + nguồn
+   chỉ-insert, hoặc (b) đọc changelog PK rồi dùng cửa sổ/OVER. Tài liệu đã đọc không nói cửa sổ TVF có nhận
+   changelog hay không.
+2. Flink Agents 0.3.0 chạy thật trên Flink 2.2 với đầu vào là bảng log Fluss.
+3. Tiering sang Iceberg qua Lakekeeper + Silo trong stack hiện tại (Fluss bundle Iceberg 1.10.1; plugin 1.12
+   cần Java 17 ở mọi tiến trình nạp nó).
+4. Nhiều câu luật trong một statement set có dùng chung một lần đọc nguồn không (chưa tìm thấy trong tài liệu).
+5. Bộ nhớ: Fluss + Flink (DETECT, AGENT, SINK, tiering) + Lakekeeper + Silo + Trino trong 6GiB.
+6. `litellm` cần `NINEROUTER_API_KEY` thật; chưa có thì AGENT không chạy.
+
+## 9. Việc sẽ bỏ khỏi v1 nếu duyệt
+
+Webhook ingest + `events_inbound_staging`; `rule_sql.py` sinh một job mỗi luật; ghi tay `lake.bronze/silver`
+trong Job A (và lỗi trùng khoá `event_id` vs `(entity_type, event_id)` đi theo); Trino khỏi đường nóng.
+UI hiện tại làm lại theo spec riêng.
+
+## 10. Để người làm quyết định
+
+Tên cột, bộ luật mẫu và ngưỡng, định dạng tool trả về, cách sinh dữ liệu giả (tôi chọn: Postgres có
+`transactions` + `accounts`, một script sinh giao dịch có chèn sẵn vài mẫu gian lận), thứ tự migrate từ v1.

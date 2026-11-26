@@ -9,16 +9,15 @@
   <packaging>pom</packaging>
 
   <modules>
-    <module>sql-tests</module>
     <module>agent</module>
   </modules>
 
   <properties>
     <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <flink.version>2.3.0</flink.version>
+    <flink.version>2.2.1</flink.version>
     <junit.version>5.10.2</junit.version>
-    <flink-agents.version>0.4.0</flink-agents.version>
+    <flink-agents.version>0.3.0</flink-agents.version>
     <jackson.version>2.17.2</jackson.version>
   </properties>
 </project>

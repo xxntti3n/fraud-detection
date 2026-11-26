@@ -1,0 +1,276 @@
+# Stack đầy đủ của v1. Chạy từ repo root: `make up` (compose -f deploy/docker-compose.yml).
+# Biến đọc từ deploy/.env (xem deploy/.env.example) — không commit .env.
+name: fraud
+
+services:
+  zookeeper:
+    image: zookeeper:3.9
+    environment:
+      ZOO_4LW_COMMANDS_WHITELIST: srvr,ruok
+    mem_limit: 320m
+
+  fluss-coordinator:
+    image: apache/fluss:1.0.0
+    command: coordinatorServer
+    depends_on:
+      - zookeeper
+    environment:
+      FLUSS_PROPERTIES: |
+        zookeeper.address: zookeeper:2181
+        bind.listeners: FLUSS://fluss-coordinator:9123
+        advertised.listeners: FLUSS://fluss-coordinator:9123
+    ports:
+      - "${FLUSS_PORT:-9123}:9123"
+    mem_limit: 640m
+
+  fluss-tablet:
+    image: apache/fluss:1.0.0
+    command: tabletServer
+    depends_on:
+      - fluss-coordinator
+    environment:
+      FLUSS_PROPERTIES: |
+        zookeeper.address: zookeeper:2181
+        coordinator.host: fluss-coordinator
+        coordinator.port: 9123
+        bind.listeners: FLUSS://fluss-tablet:9123
+        advertised.listeners: FLUSS://fluss-tablet:9123
+        tablet-server.id: 0
+        data.dir: /tmp/fluss-data
+    mem_limit: 768m
+
+  postgres:
+    image: postgres:17-alpine
+    # wal_level=logical là điều kiện của postgres-cdc (Job A).
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=8
+      - -c
+      - max_wal_senders=8
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-fraud}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fraud}
+      POSTGRES_DB: ${POSTGRES_DB:-fraud}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-fraud} -d ${POSTGRES_DB:-fraud}"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+    mem_limit: 384m
+
+  silo:
+    # MinIO-compatible S3 (Lakekeeper ví dụ chính thức dùng nó); giữ credential tĩnh cho đơn giản.
+    image: pgsty/silo:RELEASE.2026-11-12T00-00-00Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${SILO_ROOT_USER:-fraud}
+      MINIO_ROOT_PASSWORD: ${SILO_ROOT_PASSWORD:-fraud-local-only}
+    volumes:
+      - silodata:/data
+    ports:
+      - "${SILO_PORT:-9000}:9000"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+    mem_limit: 512m
+
+  silo-bucket:
+    image: pgsty/silo:RELEASE.2026-11-12T00-00-00Z
+    depends_on:
+      silo:
+        condition: service_healthy
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        mc alias set lake http://silo:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" &&
+        mc mb --ignore-existing lake/fraud
+    environment:
+      MINIO_ROOT_USER: ${SILO_ROOT_USER:-fraud}
+      MINIO_ROOT_PASSWORD: ${SILO_ROOT_PASSWORD:-fraud-local-only}
+    restart: "no"
+
+  lakekeeper-migrate:
+    image: quay.io/lakekeeper/catalog:v0.15.1
+    command: ["migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: &lakekeeper-env
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://${POSTGRES_USER:-fraud}:${POSTGRES_PASSWORD:-fraud}@postgres:5432/lakekeeper
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://${POSTGRES_USER:-fraud}:${POSTGRES_PASSWORD:-fraud}@postgres:5432/lakekeeper
+      LAKEKEEPER__PG_ENCRYPTION_KEY: ${LAKEKEEPER_ENCRYPTION_KEY:?đặt LAKEKEEPER_ENCRYPTION_KEY trong deploy/.env}
+      RUST_LOG: info
+    restart: "no"
+    mem_limit: 256m
+
+  lakekeeper:
+    image: quay.io/lakekeeper/catalog:v0.15.1
+    command: ["serve"]
+    depends_on:
+      lakekeeper-migrate:
+        condition: service_completed_successfully
+      silo:
+        condition: service_healthy
+    environment:
+      <<: *lakekeeper-env
+      LAKEKEEPER__BASE_URI: http://lakekeeper:8181
+    ports:
+      - "${LAKEEPER_PORT:-8181}:8181"
+    healthcheck:
+      test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+    mem_limit: 320m
+
+  lakekeeper-bootstrap:
+    # One-shot nhưng phải idempotent: Lakekeeper trả 400 khi đã bootstrap, nên kiểm trước.
+    image: curlimages/curl:8.10.1
+    depends_on:
+      lakekeeper:
+        condition: service_healthy
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        if curl -fsS http://lakekeeper:8181/management/v1/info | grep -q '"bootstrapped":true'; then
+          echo "catalog đã bootstrap, bỏ qua"
+        else
+          curl -fsS -X POST http://lakekeeper:8181/management/v1/bootstrap \
+            -H "Content-Type: application/json" -d '{"accept-terms-of-use": true}' -o /dev/null
+          echo "đã bootstrap catalog"
+        fi
+    restart: "no"
+
+  lakekeeper-warehouse:
+    image: curlimages/curl:8.10.1
+    depends_on:
+      lakekeeper-bootstrap:
+        condition: service_completed_successfully
+      silo-bucket:
+        condition: service_completed_successfully
+    volumes:
+      - ./lakekeeper/create-default-warehouse.json:/tmp/warehouse.json:ro
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        if curl -fsS http://lakekeeper:8181/management/v1/warehouse | grep -q '"name":"fraud"'; then
+          echo "warehouse fraud đã có, bỏ qua"
+        else
+          curl -fsS -X POST http://lakekeeper:8181/management/v1/warehouse \
+            -H "Content-Type: application/json" -d @/tmp/warehouse.json -o /dev/null
+          echo "đã tạo warehouse fraud"
+        fi
+    restart: "no"
+
+  jobmanager:
+    build: ./flink
+    command: jobmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        jobmanager.memory.process.size: 1g
+        taskmanager.numberOfTaskSlots: 2
+        execution.checkpointing.interval: 10s
+        state.checkpoints.dir: file:///opt/flink/checkpoints
+        restart-strategy.type: fixed-delay
+        restart-strategy.fixed-delay.attempts: 30
+        restart-strategy.fixed-delay.delay: 5s
+    volumes:
+      - flink-checkpoints:/opt/flink/checkpoints
+    ports:
+      - "${FLINK_PORT:-8081}:8081"
+    mem_limit: 1280m
+
+  taskmanager:
+    build: ./flink
+    command: taskmanager
+    depends_on:
+      - jobmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        taskmanager.numberOfTaskSlots: 2
+        taskmanager.memory.process.size: 1536m
+        execution.checkpointing.interval: 10s
+        state.checkpoints.dir: file:///opt/flink/checkpoints
+        restart-strategy.type: fixed-delay
+        restart-strategy.fixed-delay.attempts: 30
+        restart-strategy.fixed-delay.delay: 5s
+    volumes:
+      - flink-checkpoints:/opt/flink/checkpoints
+    mem_limit: 1792m
+
+  sql-gateway:
+    build: ./flink
+    command: /opt/flink/bin/sql-gateway.sh start-foreground
+    depends_on:
+      - jobmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        rest.address: jobmanager
+        rest.port: 8081
+        execution.target: remote
+        execution.checkpointing.interval: 10s
+        restart-strategy.type: fixed-delay
+        restart-strategy.fixed-delay.attempts: 30
+        restart-strategy.fixed-delay.delay: 5s
+        table.exec.state.ttl: 1 h
+        sql-gateway.endpoint.rest.address: 0.0.0.0
+        sql-gateway.endpoint.rest.port: 8083
+        env.java.opts.all: -Xmx700m
+    ports:
+      - "${GATEWAY_PORT:-8083}:8083"
+    mem_limit: 1024m
+
+  trino:
+    image: trinodb/trino:484
+    depends_on:
+      lakekeeper-warehouse:
+        condition: service_completed_successfully
+    environment:
+      SILO_ROOT_USER: ${SILO_ROOT_USER:-fraud}
+      SILO_ROOT_PASSWORD: ${SILO_ROOT_PASSWORD:-fraud-local-only}
+    volumes:
+      - ./trino/catalog:/etc/trino/catalog:ro
+      - ./trino/jvm.config:/etc/trino/jvm.config:ro
+    ports:
+      - "${TRINO_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/v1/info >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    mem_limit: 1152m
+
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    environment:
+      NINEROUTER_API_KEY: ${NINEROUTER_API_KEY:?đặt NINEROUTER_API_KEY trong deploy/.env}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?đặt LITELLM_MASTER_KEY trong deploy/.env}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./litellm/config.yaml:/app/config.yaml:ro
+    ports:
+      - "${LITELLM_PORT:-4000}:4000"
+    mem_limit: 512m
+
+volumes:
+  pgdata:
+  silodata:
+  flink-checkpoints:
