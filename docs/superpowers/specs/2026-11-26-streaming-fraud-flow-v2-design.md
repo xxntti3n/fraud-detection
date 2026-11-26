@@ -32,7 +32,7 @@ Postgres: transactions, accounts   (+ bộ sinh dữ liệu giả)
    ▼
 Fluss
   ods.accounts      bảng PK (account_id)        ← dimension
-  ods.transactions  bảng giao dịch               ← xem §8 mục 1
+  ods.transactions  bảng log (chỉ thêm)         ← đã chốt, xem §8 mục 1
    │
    ▼  Job DETECT (Flink SQL)
    luật (MATCH_RECOGNIZE / cửa sổ)  →  lookup join ods.accounts
@@ -52,7 +52,7 @@ Fluss  dwd.verdicts    bảng log             ← decision, confidence, reasons
 
 ## 4. Mỗi chặng (và căn cứ)
 
-- **CDC → Fluss**: `postgres-cdc` (SQL source) ghi vào Fluss. Dimension là bảng PK.
+- **CDC → Fluss**: `postgres-cdc` (SQL source) ghi vào Fluss. Dimension là bảng PK. Giao dịch là **bảng log**: nguồn CDC bỏ update/delete (`debezium.skipped.operations=u,d`) và đọc thành append-only (`scan.read-changelog-as-append-only.enabled=true`); xem spike `docs/spikes/2026-11-27-cdc-fluss-shape.md`.
 - **DETECT**: luật là câu SQL. `MATCH_RECOGNIZE` cho chuỗi (vd. giao dịch nhỏ rồi lớn trong 1 phút,
   dùng `WITHIN`); cửa sổ TUMBLE/HOP cho đếm/tổng. Làm giàu bằng lookup join
   `FOR SYSTEM_TIME AS OF proc_time` vào `ods.accounts` (mẫu của blog Fluss, thay cache ngoài).
@@ -101,10 +101,7 @@ Chọn B. Đây là lựa chọn của tôi, chưa được bạn xác nhận.
 
 ## 8. Chưa kiểm chứng — spike trước khi làm
 
-1. **Giao dịch vào Fluss là bảng log hay PK?** `MATCH_RECOGNIZE` chỉ nhận đầu vào append-only. Nguồn
-   `postgres-cdc` phát changelog; sink vào bảng PK thì đọc ra lại là changelog. Cần thử: (a) bảng log + nguồn
-   chỉ-insert, hoặc (b) đọc changelog PK rồi dùng cửa sổ/OVER. Tài liệu đã đọc không nói cửa sổ TVF có nhận
-   changelog hay không.
+1. ~~Giao dịch vào Fluss là bảng log hay PK?~~ **Đã kiểm chứng 2026-11-27: bảng log.** Nguồn `postgres-cdc` chỉ-insert (`debezium.skipped.operations=u,d` + `scan.read-changelog-as-append-only.enabled=true`) vào bảng log; `MATCH_RECOGNIZE` trả 7 dòng trên dữ liệu có cặp gian lận. `MATCH_RECOGNIZE` trên bảng PK bị từ chối ("doesn't support consuming update and delete changes"). Chi tiết: `docs/spikes/2026-11-27-cdc-fluss-shape.md`.
 2. Flink Agents 0.3.0 chạy thật trên Flink 2.2 với đầu vào là bảng log Fluss.
 3. Tiering sang Iceberg qua Lakekeeper + Silo trong stack hiện tại (Fluss bundle Iceberg 1.10.1; plugin 1.12
    cần Java 17 ở mọi tiến trình nạp nó).

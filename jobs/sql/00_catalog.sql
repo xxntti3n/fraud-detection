@@ -1,0 +1,28 @@
+-- Catalog Fluss + database + bảng đích của CDC. Chạy cùng session với 10_ingest.sql
+-- (scripts/run_sql.py nhận nhiều file, dùng một session).
+CREATE CATALOG fluss WITH (
+    'type' = 'fluss',
+    'bootstrap.servers' = 'fluss-coordinator:9123'
+);
+
+CREATE DATABASE IF NOT EXISTS fluss.fraud;
+
+-- Dimension: bảng PK, nguồn của lookup join ở Job DETECT.
+CREATE TABLE IF NOT EXISTS fluss.fraud.accounts (
+    account_id STRING,
+    name       STRING,
+    country    STRING,
+    updated_at TIMESTAMP_LTZ(3),
+    PRIMARY KEY (account_id) NOT ENFORCED
+);
+
+-- Giao dịch: bảng log (không khai PRIMARY KEY) để MATCH_RECOGNIZE nhận đầu vào append-only.
+CREATE TABLE IF NOT EXISTS fluss.fraud.transactions (
+    transaction_id STRING,
+    account_id     STRING,
+    amount         DECIMAL(12, 2),
+    merchant       STRING,
+    country        STRING,
+    created_at     TIMESTAMP_LTZ(3),
+    WATERMARK FOR created_at AS created_at - INTERVAL '5' SECOND
+);
