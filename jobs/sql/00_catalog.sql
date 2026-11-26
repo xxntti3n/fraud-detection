@@ -25,4 +25,8 @@ CREATE TABLE IF NOT EXISTS fluss.fraud.transactions (
     country        STRING,
     created_at     TIMESTAMP_LTZ(3),
     WATERMARK FOR created_at AS created_at - INTERVAL '5' SECOND
+) WITH (
+    -- Tiering sang Iceberg do Fluss làm (code của mình không ghi Iceberg). Đã chạy bằng cách tạo bảng với 2 option này; ALTER TABLE ... SET chưa thử.
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
 );

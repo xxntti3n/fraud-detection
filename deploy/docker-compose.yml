@@ -10,21 +10,34 @@ services:
     mem_limit: 320m
 
   fluss-coordinator:
-    image: apache/fluss:1.0.0
+    build: ./fluss
+    image: fraud-fluss:1.0.0
     command: coordinatorServer
     depends_on:
-      - zookeeper
+      zookeeper:
+        condition: service_started
+      lakekeeper-warehouse:
+        condition: service_completed_successfully
     environment:
       FLUSS_PROPERTIES: |
         zookeeper.address: zookeeper:2181
         bind.listeners: FLUSS://fluss-coordinator:9123
         advertised.listeners: FLUSS://fluss-coordinator:9123
+        datalake.format: iceberg
+        datalake.iceberg.type: rest
+        datalake.iceberg.uri: http://lakekeeper:8181/catalog
+        datalake.iceberg.warehouse: fraud
+    # remote.data.dir (mặc định /tmp/fluss-remote-data) phải dùng chung coordinator + tablet: coordinator
+    # ghi file lake snapshot (.offsets) còn getLakeSnapshot có thể chạy ở tablet; mỗi container một ổ riêng
+    # thì tiering lỗi FileNotFoundException (xem docs/spikes/2026-11-27-tiering-iceberg.md).
+    volumes:
+      - fluss-remote:/tmp/fluss-remote-data
     ports:
       - "${FLUSS_PORT:-9123}:9123"
     mem_limit: 640m
 
   fluss-tablet:
-    image: apache/fluss:1.0.0
+    image: fraud-fluss:1.0.0
     command: tabletServer
     depends_on:
       - fluss-coordinator
@@ -37,6 +50,12 @@ services:
         advertised.listeners: FLUSS://fluss-tablet:9123
         tablet-server.id: 0
         data.dir: /tmp/fluss-data
+        datalake.format: iceberg
+        datalake.iceberg.type: rest
+        datalake.iceberg.uri: http://lakekeeper:8181/catalog
+        datalake.iceberg.warehouse: fraud
+    volumes:
+      - fluss-remote:/tmp/fluss-remote-data
     mem_limit: 768m
 
   postgres:
@@ -236,6 +255,44 @@ services:
       - "${GATEWAY_PORT:-8083}:8083"
     mem_limit: 1024m
 
+  tiering:
+    # Job tiering của Fluss (Fluss -> Iceberg qua Lakekeeper). Nộp vào cluster Flink có sẵn; one-shot,
+    # idempotent (bỏ qua nếu job đã chạy). Phải truyền lại MỌI datalake.* của server.yaml (doc Fluss 1.0).
+    build: ./flink
+    depends_on:
+      jobmanager:
+        condition: service_started
+      fluss-coordinator:
+        condition: service_started
+      lakekeeper-warehouse:
+        condition: service_completed_successfully
+    environment:
+      SILO_ROOT_USER: ${SILO_ROOT_USER:-fraud}
+      SILO_ROOT_PASSWORD: ${SILO_ROOT_PASSWORD:-fraud-local-only}
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        until /opt/flink/bin/flink list -m jobmanager:8081 -r >/tmp/running.txt 2>&1; do sleep 3; done
+        if grep -q 'Tiering Service' /tmp/running.txt; then
+          echo "tiering đã chạy, bỏ qua"
+        else
+          /opt/flink/bin/flink run -m jobmanager:8081 -d /opt/flink/tiering/fluss-flink-tiering-1.0.0.jar \
+            --fluss.bootstrap.servers fluss-coordinator:9123 \
+            --datalake.format iceberg \
+            --datalake.iceberg.type rest \
+            --datalake.iceberg.uri http://lakekeeper:8181/catalog \
+            --datalake.iceberg.warehouse fraud \
+            --datalake.iceberg.io-impl org.apache.iceberg.aws.s3.S3FileIO \
+            --datalake.iceberg.s3.endpoint http://silo:9000 \
+            --datalake.iceberg.s3.path-style-access true \
+            --datalake.iceberg.s3.access-key-id "$$SILO_ROOT_USER" \
+            --datalake.iceberg.s3.secret-access-key "$$SILO_ROOT_PASSWORD" \
+            --datalake.iceberg.client.region local-01
+        fi
+    restart: "no"
+    mem_limit: 512m
+
   trino:
     image: trinodb/trino:484
     depends_on:
@@ -271,6 +328,7 @@ services:
     mem_limit: 512m
 
 volumes:
+  fluss-remote:
   pgdata:
   silodata:
   flink-checkpoints:
