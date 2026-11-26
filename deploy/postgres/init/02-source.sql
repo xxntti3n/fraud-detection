@@ -21,6 +21,11 @@ CREATE TABLE IF NOT EXISTS shop.transactions (
     created_at     timestamptz NOT NULL DEFAULT now()
 );
 
+-- Flink CDC cần giá trị "before" khi nhận UPDATE/DELETE. `accounts` bị generator upsert (ON CONFLICT DO UPDATE) nên phải
+-- REPLICA IDENTITY FULL; mặc định (DEFAULT) job ingest lỗi `The "before" field of UPDATE/DELETE message is null`.
+-- Idempotent. Chi tiết: docs/spikes/2026-11-27-tiering-iceberg.md.
+ALTER TABLE shop.accounts REPLICA IDENTITY FULL;
+
 -- Publication cho Flink CDC (postgres-cdc đọc bằng pgoutput). Task 3 trỏ nguồn
 -- vào publication này qua `debezium.publication.name`, hoặc để Debezium tự tạo
 -- publication riêng; tạo sẵn ở đây để schema là nguồn sự thật.

@@ -12,9 +12,6 @@ ARG ICEBERG_VERSION=1.12.0
 # bỏ khi Fluss bundle Iceberg >= 1.12 hoặc tiering chạy tách image khỏi iceberg-flink-runtime 1.12)
 # Tiering của Fluss: jar job + lake connector Iceberg (Fluss 1.0.0 bundle Iceberg 1.10.1) + S3FileIO cùng bản 1.10.1.
 ARG ICEBERG_FLUSS_VERSION=1.10.1
-# Jackson không bundle trong Flink; S3V4RestSignerClient của iceberg-aws 1.10.1 (Lakekeeper ký S3 từ xa vì
-# warehouse sts-enabled=false) cần nó. Bản = jackson-bom của iceberg-bom 1.10.1.
-ARG JACKSON_VERSION=2.19.2
 ARG CDC_VERSION=3.7.0-2.2
 ARG JDBC_VERSION=4.1.0-2.2
 ARG PG_DRIVER_VERSION=42.7.7
@@ -31,9 +28,6 @@ RUN set -eux; \
     fetch "$MAVEN/org/apache/iceberg/iceberg-aws-bundle/$ICEBERG_FLUSS_VERSION/iceberg-aws-bundle-$ICEBERG_FLUSS_VERSION.jar"; \
     fetch "$MAVEN/org/apache/fluss/fluss-lake-iceberg/$FLUSS_VERSION/fluss-lake-iceberg-$FLUSS_VERSION.jar"; \
     fetch "$MAVEN/org/apache/iceberg/iceberg-aws/$ICEBERG_FLUSS_VERSION/iceberg-aws-$ICEBERG_FLUSS_VERSION.jar"; \
-    for a in jackson-databind jackson-core jackson-annotations; do \
-      fetch "$MAVEN/com/fasterxml/jackson/core/$a/$JACKSON_VERSION/$a-$JACKSON_VERSION.jar"; \
-    done; \
     mkdir -p /opt/flink/tiering; \
     curl -fsSL -o "/opt/flink/tiering/fluss-flink-tiering-$FLUSS_VERSION.jar" "$MAVEN/org/apache/fluss/fluss-flink-tiering/$FLUSS_VERSION/fluss-flink-tiering-$FLUSS_VERSION.jar"; \
     fetch "$MAVEN/org/apache/flink/flink-sql-connector-postgres-cdc/$CDC_VERSION/flink-sql-connector-postgres-cdc-$CDC_VERSION.jar"; \

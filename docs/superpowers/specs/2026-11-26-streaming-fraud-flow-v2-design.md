@@ -65,9 +65,9 @@ Fluss  dwd.verdicts    bảng log             ← decision, confidence, reasons
 - **Verdict → alert**: ngưỡng cố định (cấu hình, không hardcode) quyết định `alert` / `review` / `dismiss`.
 - **Iceberg**: `table.datalake.enabled=true` trên các bảng cần lưu; coordinator cấu hình
   `datalake.format=iceberg`, `datalake.iceberg.type=rest`, warehouse/uri trỏ Lakekeeper + Silo.
-  Tiering là job Flink riêng của Fluss (`fluss-flink-tiering`), mặc định freshness 3 phút. **Đã chạy (2026-11-27):** `transactions`
-  tiering sang Iceberg, Trino đếm khớp Fluss/Postgres (139/139/139); cần plugin Iceberg + hadoop + aws trong image Fluss, `remote-signing-enabled:false`
-  ở warehouse Lakekeeper, và `remote.data.dir` dùng chung coordinator/tablet. Freshness 30s **chưa đạt** (đo ~105s một lô); compaction **unverified**.
+  Tiering là job Flink riêng của Fluss (`fluss-flink-tiering`), mặc định freshness 3 phút. **Đã chạy (2026-11-27):** `transactions` tiering sang Iceberg liên tục (một job, không nộp lại), Trino đếm khớp Fluss/Postgres (171/171/171, không trùng `transaction_id`); cần plugin Iceberg + hadoop + aws trong image Fluss,
+  `remote-signing-enabled:false` ở warehouse Lakekeeper (chỉ áp lúc tạo warehouse; xem runbook trong spike), `remote.data.dir` dùng chung coordinator/tablet, `shop.accounts` REPLICA IDENTITY FULL cho ingest.
+  Lag Fluss -> Iceberg đo được ~17-27s và ~50s ở hai lô, vòng tiering quan sát mỗi 60s; freshness 30s **chưa chứng minh** (hai mẫu, chưa tra chu kỳ 60s); compaction **unverified**.
   Chi tiết: `docs/spikes/2026-11-27-tiering-iceberg.md`.
 
 ## 5. Luật
@@ -107,8 +107,7 @@ Chọn B. Đây là lựa chọn của tôi, chưa được bạn xác nhận.
 1. **Giao dịch vào Fluss: bảng log, nhưng còn một rủi ro mở.** Đã kiểm chứng 2026-11-27: nguồn `postgres-cdc` chỉ-insert (`debezium.skipped.operations=u,d` + `scan.read-changelog-as-append-only.enabled=true`) vào bảng log; `MATCH_RECOGNIZE` trả 7 dòng trên dữ liệu có cặp gian lận; trên bảng PK bị từ chối ("doesn't support consuming update and delete changes"). **Còn mở:** bảng log mất upsert, nộp lại ingest không savepoint làm CDC snapshot lại và ghi trùng (đo: 80 → 159 dòng, 80 `transaction_id` khác nhau), nên luật đếm/tổng theo cửa sổ bị cộng đôi (riêng `MATCH_RECOGNIZE` nhỏ→lớn đo được vẫn 7 khớp trên bảng nhân đôi, nhờ yêu cầu hai dòng liền nhau; không bảo đảm). **Yêu cầu:** DETECT (Task 5) hoặc ingest phải dedupe theo `transaction_id`; đề xuất `ROW_NUMBER() OVER (PARTITION BY transaction_id ORDER BY proc_time) = 1` (keep-first) — **chưa kiểm chứng đến khi Task 5 chạy**. Chi tiết: `docs/spikes/2026-11-27-cdc-fluss-shape.md`.
 2. Flink Agents 0.3.0 chạy thật trên Flink 2.2 với đầu vào là bảng log Fluss.
 3. ~~Tiering sang Iceberg qua Lakekeeper + Silo~~ **Đã kiểm chứng 2026-11-27**: Fluss tiering ghi `transactions` sang Iceberg, Trino đọc 139 = Fluss 139 = Postgres 139,
-   không trùng `transaction_id`. Java 17 ở cả hai image. Cần WORKAROUND jar Iceberg 1.10.1 trong image Flink (iceberg-flink-runtime 1.12 cùng classpath). **Còn unverified:** freshness
-   30s (đo ~105s), compaction, restart coordinator/tablet, ALTER TABLE bật datalake, `remote.data.dir` trên S3. Chi tiết: `docs/spikes/2026-11-27-tiering-iceberg.md`.
+   không trùng `transaction_id`. Java 17 ở cả hai image. Cần WORKAROUND jar Iceberg 1.10.1 trong image Flink (iceberg-flink-runtime 1.12 cùng classpath). **Còn unverified:** freshness 30s (hai mẫu đo 17-27s và ~50s, vòng 60s), compaction, restart coordinator/tablet, ALTER TABLE trên bảng đã có dữ liệu (ALTER trên bảng thử mới: đã kiểm), `remote.data.dir` trên S3. Chi tiết: `docs/spikes/2026-11-27-tiering-iceberg.md`.
 4. Nhiều câu luật trong một statement set có dùng chung một lần đọc nguồn không (chưa tìm thấy trong tài liệu).
 5. Bộ nhớ: Fluss + Flink (DETECT, AGENT, SINK, tiering) + Lakekeeper + Silo + Trino trong 6GiB.
 6. `litellm` cần `NINEROUTER_API_KEY` thật; chưa có thì AGENT không chạy.
