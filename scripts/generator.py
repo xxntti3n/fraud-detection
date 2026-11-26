@@ -1,396 +1,323 @@
 #!/usr/bin/env python3
-"""Sinh sự kiện tổng hợp có nhãn cho kiểm thử end-to-end (brief Task 8).
+"""Bộ sinh dữ liệu nguồn cho flow v2: `shop.accounts` + `shop.transactions`.
 
-Phân phối: giờ cao điểm 9–11h và 19–22h, entity lặp theo Zipf, 2% fraud chia
-ba pattern `burst`, `amount_spike`, `new_device`. Cùng seed → cùng dữ liệu.
+Postgres là nguồn duy nhất; Flink CDC đọc thay đổi qua publication
+`shop_publication` (xem `deploy/postgres/init/02-source.sql`). Máy chạy không
+có `psycopg` nên script ghi bằng `psql` qua `docker compose exec`.
 
-Hai sink:
+Mẫu gian lận có nhãn: một giao dịch nhỏ (< `SMALL_AMOUNT`) rồi một giao dịch
+lớn (> `LARGE_AMOUNT`) trên cùng account, cách nhau dưới 60 giây. Nhãn
+`Transaction.is_fraud` chỉ dùng để đo recall ở test Task 5, KHÔNG ghi vào DB.
 
-- `webhook` (mặc định): POST từng sự kiện vào control API `/api/ingest/<source>`;
-  Job A đọc `events_inbound_staging` bằng postgres-cdc.
-- `mysql`: ghi file SQL `INSERT INTO <table> ...` cho một bảng nghiệp vụ mà
-  source `mysql-cdc`/`postgres-cdc` đọc trực tiếp (kind `sql` của spec). Cột
-  khớp payload Job A parse: event_id, entity_id, entity_type, event_type,
-  amount, ts_event, received_at, device_id.
-
-Nhãn luôn ghi ra CSV `--labels` (entity_id, event_id, is_fraud, pattern) để
-`scripts/e2e_check.py` đo recall. Bảng `labels` trong DB chưa có: migration
-không tạo bảng đó và E2E không cần truy vấn nó (Ruling Task 8).
-
-Ruling Task 8: mọi ca fraud đều mang amount > ngưỡng của rule mẫu (20tr) và
-`new_device` cũng vậy — v1 không có chiều device trong `events_normalized` và
-cửa sổ Flink không diễn đạt được "lần đầu thấy thiết bị", nên nhãn
-`new_device` chỉ đo được qua rule amount. Khi schema có `device_id` thì
-siết lại pattern này.
+Cùng seed cho cùng `transaction_id`; chạy lại upsert theo PK nên số dòng không
+tăng khi dữ liệu không đổi.
 """
 
 from __future__ import annotations
 
 import argparse
-import csv
-import json
 import os
 import random
+import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
-from bisect import bisect_right
-from collections import deque
-from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from itertools import accumulate
 from pathlib import Path
 
-PATTERNS = {"burst", "amount_spike", "new_device"}
-PATTERN_ORDER = ("burst", "amount_spike", "new_device")
-PEAK_HOURS = (9, 10, 19, 20, 21)
-HOUR_WEIGHTS = tuple(3 if hour in PEAK_HOURS else 1 for hour in range(24))
-EVENTS_PER_ENTITY_DAY = 4
-# Mốc thời gian cố định: dữ liệu tất định, không phụ thuộc đồng hồ máy chạy.
-BASE_TIME = datetime(2026, 1, 1, tzinfo=UTC)
-ENTITY_TYPE = "driver"
-EVENT_TYPE = "payment"
+# Ngưỡng của mẫu gian lận "nhỏ rồi lớn" (đơn vị VND, lưu numeric(12,2)).
+SMALL_AMOUNT = 1000
+LARGE_AMOUNT = 5_000_000
+# Số giao dịch mỗi batch và số account seed mặc định.
+BATCH_SIZE = 200
+DEFAULT_ACCOUNTS = 20
+# Giao dịch/giây giữa hai batch; 0 = không chờ.
+DEFAULT_RATE = 10.0
+# Tỉ lệ account nhận một cặp gian lận trong mỗi batch.
+DEFAULT_FRAUD_RATIO = 0.05
+FRAUD_LABEL = True
+
+MIN_AMOUNT = 1
+MAX_FRAUD_AMOUNT = LARGE_AMOUNT * 2
+MIN_NORMAL_AMOUNT = 10_000
+MAX_NORMAL_AMOUNT = 2_000_000
+
+COUNTRIES = ("VN", "SG", "TH", "MY", "ID")
+MERCHANTS = ("shopee", "lazada", "tiki", "grab", "be", "vinmart", "cgv", "tiki-pay")
+
 CENT = Decimal("0.01")
+_ID_BITS = 64
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_COMPOSE_FILE = _REPO_ROOT / "deploy" / "docker-compose.yml"
+_ENV_FILE = _REPO_ROOT / "deploy" / ".env"
+_POSTGRES_SERVICE = "postgres"
 
 
 @dataclass(frozen=True)
-class Event:
-    event_id: str
-    entity_id: str
-    entity_type: str
-    event_type: str
+class Account:
+    account_id: str
+    name: str
+    country: str
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class Transaction:
+    transaction_id: str
+    account_id: str
     amount: Decimal
-    ts_event: datetime
-    received_at: datetime
-    device_id: str
-
-
-@dataclass(frozen=True)
-class Label:
-    entity_id: str
-    event_id: str
-    is_fraud: bool
-    pattern: str
-
-
-@dataclass
-class Dataset:
-    events: list[Event]
-    labels: list[Label]
-
-
-def _validate(days: int, entities: int, fraud_rate: float) -> None:
-    if days < 1:
-        raise ValueError("days phải >= 1")
-    if entities < 1:
-        raise ValueError("entities phải >= 1")
-    if not 0.0 <= fraud_rate <= 1.0:
-        raise ValueError("fraud-rate phải trong [0, 1]")
-
-
-def _pick_entity(rng: random.Random, entity_ids: list[str], cum: list[float]) -> str:
-    """Zipf s=1: entity đầu xuất hiện nhiều hơn entity cuối."""
-    index = bisect_right(cum, rng.random() * cum[-1])
-    return entity_ids[min(index, len(entity_ids) - 1)]
-
-
-def _pick_burst_entity(
-    rng: random.Random, entity_ids: list[str], cum: list[float], used: set[str]
-) -> str:
-    """Mỗi ca burst một entity riêng: nhãn gom theo entity phải là đúng một ca."""
-    for _ in range(20):
-        entity_id = _pick_entity(rng, entity_ids, cum)
-        if entity_id not in used:
-            used.add(entity_id)
-            return entity_id
-    for entity_id in entity_ids:
-        if entity_id not in used:
-            used.add(entity_id)
-            return entity_id
-    raise ValueError("hết entity cho ca burst; tăng --entities")
+    merchant: str
+    country: str
+    created_at: datetime
+    is_fraud: bool = False
 
 
 def _amount(rng: random.Random, low: int, high: int) -> Decimal:
-    return (Decimal(rng.randrange(low, high)) + CENT).quantize(CENT)
+    """Số tiền ngẫu nhiên trong [low, high) đồng, chính xác tới cent."""
+    return (Decimal(rng.randrange(low * 100, high * 100)) / 100).quantize(CENT)
 
 
-def _normal_amount(rng: random.Random) -> Decimal:
-    """Lognormal quanh ~1–3tr VND; hiếm khi vượt ngưỡng fraud."""
-    return (Decimal(str(rng.lognormvariate(14.3, 0.7)))).quantize(CENT)
-
-
-def iter_dataset(
-    days: int,
-    entities: int,
-    fraud_rate: float,
-    seed: int,
-    anchor: datetime = BASE_TIME,
-) -> Iterator[tuple[Event, str | None]]:
-    """Sinh lần lượt (event, pattern) — pattern None là sự kiện bình thường.
-
-    Sinh theo luồng để CLI không phải giữ toàn bộ 30 ngày trong RAM.
-    """
-    _validate(days, entities, fraud_rate)
-    rng = random.Random(seed)
-    entity_ids = [f"d{i}" for i in range(entities)]
-    cum = list(accumulate(1.0 / (i + 1) for i in range(len(entity_ids))))
-    counter = 0
-    total_events = days * entities * EVENTS_PER_ENTITY_DAY
-    fraud_cases = max(3, round(total_events * fraud_rate / 4))
-    cases_done = 0
-    burst_used: set[str] = set()
-
-    def make_event(
-        entity_id: str,
-        amount: Decimal,
-        ts_event: datetime,
-        device_id: str,
-    ) -> Event:
-        nonlocal counter
-        counter += 1
-        return Event(
-            event_id=f"e{seed:04d}-{counter:08d}",
-            entity_id=entity_id,
-            entity_type=ENTITY_TYPE,
-            event_type=EVENT_TYPE,
-            amount=amount,
-            ts_event=ts_event,
-            received_at=ts_event + timedelta(seconds=rng.uniform(0.0, 2.0)),
-            device_id=device_id,
-        )
-
-    for day in range(days):
-        day_start = anchor + timedelta(days=day)
-        for _ in range(entities * EVENTS_PER_ENTITY_DAY):
-            hour = rng.choices(range(24), weights=HOUR_WEIGHTS)[0]
-            entity_id = _pick_entity(rng, entity_ids, cum)
-            ts_event = day_start + timedelta(hours=hour, seconds=rng.randrange(3600))
-            yield (
-                make_event(entity_id, _normal_amount(rng), ts_event, f"dev-{entity_id}"),
-                None,
-            )
-
-        target_cases = round(fraud_cases * (day + 1) / days)
-        while cases_done < target_cases:
-            pattern = PATTERN_ORDER[cases_done % len(PATTERN_ORDER)]
-            if pattern == "burst":
-                entity_id = _pick_burst_entity(rng, entity_ids, cum, burst_used)
-            else:
-                entity_id = _pick_entity(rng, entity_ids, cum)
-            cases_done += 1
-            start = day_start + timedelta(
-                hours=rng.randint(8, 21), seconds=rng.randrange(3600)
-            )
-            if pattern == "burst":
-                ts_event = start
-                for _ in range(rng.randint(3, 5)):
-                    event = make_event(
-                        entity_id,
-                        _amount(rng, 21_000_000, 60_000_000),
-                        ts_event,
-                        f"dev-{entity_id}",
-                    )
-                    yield event, pattern
-                    ts_event += timedelta(seconds=rng.randint(20, 100))
-            elif pattern == "amount_spike":
-                yield (
-                    make_event(
-                        entity_id,
-                        _amount(rng, 25_000_000, 120_000_000),
-                        start,
-                        f"dev-{entity_id}",
-                    ),
-                    pattern,
-                )
-            else:  # new_device
-                yield (
-                    make_event(
-                        entity_id,
-                        _amount(rng, 21_000_000, 40_000_000),
-                        start,
-                        f"dev-{entity_id}-new{cases_done:05d}",
-                    ),
-                    pattern,
-                )
-
-
-def generate(
-    days: int,
-    entities: int,
-    fraud_rate: float,
-    seed: int,
-    anchor: datetime = BASE_TIME,
-) -> Dataset:
-    """Bản thu hết vào bộ nhớ, dùng cho test và dữ liệu nhỏ."""
-    events: list[Event] = []
-    labels: list[Label] = []
-    for event, pattern in iter_dataset(days, entities, fraud_rate, seed, anchor):
-        events.append(event)
-        if pattern is not None:
-            labels.append(
-                Label(
-                    entity_id=event.entity_id,
-                    event_id=event.event_id,
-                    is_fraud=True,
-                    pattern=pattern,
-                )
-            )
-    return Dataset(events=events, labels=labels)
-
-
-def webhook_payload(event: Event) -> dict:
-    """Payload đúng các khoá Job A parse (jobs/sql/10_job_a.sql)."""
-    return {
-        "event_id": event.event_id,
-        "entity_id": event.entity_id,
-        "entity_type": event.entity_type,
-        "event_type": event.event_type,
-        "amount": f"{event.amount:.2f}",
-        "ts_event": int(event.ts_event.timestamp() * 1000),
-        "device_id": event.device_id,
-    }
-
-
-def insert_statement(event: Event, table: str) -> str:
-    def q(value: str) -> str:
-        return "'" + value.replace("'", "''") + "'"
-
-    return (
-        f"INSERT INTO {table} "
-        "(event_id, entity_id, entity_type, event_type, amount, ts_event, "
-        "received_at, device_id) VALUES "
-        f"({q(event.event_id)}, {q(event.entity_id)}, {q(event.entity_type)}, "
-        f"{q(event.event_type)}, {event.amount:.2f}, "
-        f"TIMESTAMP {q(event.ts_event.strftime('%Y-%m-%d %H:%M:%S'))}, "
-        f"TIMESTAMP {q(event.received_at.strftime('%Y-%m-%d %H:%M:%S'))}, "
-        f"{q(event.device_id)});"
+def _make_transaction(
+    rng: random.Random,
+    account_id: str,
+    amount: Decimal,
+    created_at: datetime,
+    *,
+    is_fraud: bool = False,
+) -> Transaction:
+    return Transaction(
+        transaction_id=f"tx-{rng.getrandbits(_ID_BITS):0{_ID_BITS // 4}x}",
+        account_id=account_id,
+        amount=amount,
+        merchant=rng.choice(MERCHANTS),
+        country=rng.choice(COUNTRIES),
+        created_at=created_at,
+        is_fraud=is_fraud,
     )
 
 
-def _post(url: str, token: str | None, payload: dict, attempts: int = 3) -> None:
-    body = json.dumps(payload).encode()
-    headers = {"Content-Type": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    last: Exception | None = None
-    for attempt in range(attempts):
-        request = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                if response.status >= 300:
-                    raise urllib.error.HTTPError(
-                        url, response.status, response.reason, None, None
-                    )
-                return
-        except urllib.error.HTTPError as exc:
-            if exc.code < 500:  # 4xx là lỗi của mình: dừng, không thử lại
-                raise
-            last = exc
-        except OSError as exc:
-            last = exc
-        if attempt + 1 < attempts:
-            time.sleep(0.2 * (attempt + 1))
-    raise RuntimeError(f"POST {url} thất bại sau {attempts} lần: {last}")
+def generate_accounts(rng: random.Random, count: int, now: datetime) -> list[Account]:
+    """Account seed tất định theo thứ tự; chạy lại chỉ upsert, không đổi id."""
+    if count < 1:
+        raise ValueError("count phải >= 1")
+    return [
+        Account(
+            account_id=f"acc-{index:03d}",
+            name=f"Khach hang {index:03d}",
+            country=rng.choice(COUNTRIES),
+            updated_at=now,
+        )
+        for index in range(count)
+    ]
 
 
-def _emit_webhook(payloads: Iterator[dict], url: str, token: str | None, workers: int) -> int:
-    sent = 0
-    pending: deque = deque()
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for payload in payloads:
-            pending.append(pool.submit(_post, url, token, payload))
-            if len(pending) >= workers * 4:
-                pending.popleft().result()
-                sent += 1
-        while pending:
-            pending.popleft().result()
-            sent += 1
-    return sent
+def generate_batch(
+    rng: random.Random,
+    now: datetime,
+    accounts: list[str],
+    *,
+    batch_size: int = BATCH_SIZE,
+    fraud_ratio: float = DEFAULT_FRAUD_RATIO,
+) -> list[Transaction]:
+    """Sinh `batch_size` giao dịch, trong đó có các cặp gian lận được gắn nhãn.
+
+    Ba tham số đầu là interface cố định (brief Task 2). `batch_size` và
+    `fraud_ratio` là keyword-only có default để CLI truyền `--fraud-ratio`
+    mà không cần biến toàn cục.
+    """
+    if not accounts:
+        raise ValueError("accounts phải có ít nhất một phần tử")
+    if batch_size < 1:
+        raise ValueError("batch_size phải >= 1")
+    if not 0.0 <= fraud_ratio <= 1.0:
+        raise ValueError("fraud_ratio phải trong [0, 1]")
+
+    pair_count = max(1, round(len(accounts) * fraud_ratio))
+    pair_count = min(pair_count, batch_size // 2)
+
+    transactions: list[Transaction] = []
+    for _ in range(pair_count):
+        account_id = rng.choice(accounts)
+        # Đặt cặp trong quá khứ để giao dịch lớn không vượt quá `now`.
+        small_at = now - timedelta(seconds=rng.randint(60, 3600))
+        small = _make_transaction(
+            rng,
+            account_id,
+            _amount(rng, MIN_AMOUNT, SMALL_AMOUNT),
+            small_at,
+            is_fraud=FRAUD_LABEL,
+        )
+        large = _make_transaction(
+            rng,
+            account_id,
+            _amount(rng, LARGE_AMOUNT + 1, MAX_FRAUD_AMOUNT),
+            small_at + timedelta(seconds=rng.randint(1, 59)),
+            is_fraud=FRAUD_LABEL,
+        )
+        transactions.extend((small, large))
+
+    while len(transactions) < batch_size:
+        transactions.append(
+            _make_transaction(
+                rng,
+                rng.choice(accounts),
+                _amount(rng, MIN_NORMAL_AMOUNT, MAX_NORMAL_AMOUNT),
+                now - timedelta(seconds=rng.randint(0, 3600)),
+            )
+        )
+    return transactions
 
 
-def _emit_sql(lines: Iterator[str], out: Path | None) -> int:
-    written = 0
-    if out is None:
-        stream = sys.stdout
-        close = False
-    else:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        stream = out.open("w", encoding="utf-8")
-        close = True
+def _sql_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _sql_timestamp(value: datetime) -> str:
+    return _sql_literal(value.astimezone(timezone.utc).isoformat())
+
+
+def accounts_sql(accounts: list[Account]) -> str:
+    rows = ", ".join(
+        f"({_sql_literal(account.account_id)}, {_sql_literal(account.name)}, "
+        f"{_sql_literal(account.country)}, {_sql_timestamp(account.updated_at)})"
+        for account in accounts
+    )
+    return (
+        "INSERT INTO shop.accounts (account_id, name, country, updated_at) VALUES "
+        f"{rows} ON CONFLICT (account_id) DO UPDATE SET "
+        "name = EXCLUDED.name, country = EXCLUDED.country, "
+        "updated_at = EXCLUDED.updated_at;\n"
+    )
+
+
+def transactions_sql(transactions: list[Transaction]) -> str:
+    rows = ", ".join(
+        f"({_sql_literal(transaction.transaction_id)}, "
+        f"{_sql_literal(transaction.account_id)}, {transaction.amount:.2f}, "
+        f"{_sql_literal(transaction.merchant)}, {_sql_literal(transaction.country)}, "
+        f"{_sql_timestamp(transaction.created_at)})"
+        for transaction in transactions
+    )
+    return (
+        "INSERT INTO shop.transactions "
+        "(transaction_id, account_id, amount, merchant, country, created_at) VALUES "
+        f"{rows} ON CONFLICT (transaction_id) DO NOTHING;\n"
+    )
+
+
+def _psql_command(user: str, database: str) -> list[str]:
+    command = ["docker", "compose"]
+    if _ENV_FILE.is_file():
+        command += ["--env-file", str(_ENV_FILE)]
+    command += [
+        "-f",
+        str(_COMPOSE_FILE),
+        "exec",
+        "-T",
+        _POSTGRES_SERVICE,
+        "psql",
+        "-U",
+        user,
+        "-d",
+        database,
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-q",
+    ]
+    return command
+
+
+def write_sql(sql: str, *, user: str, database: str) -> None:
+    """Chạy `sql` trong một transaction psql trên container Postgres đang chạy."""
+    env = os.environ.copy()
+    # Compose từ chối file có biến `:?` rỗng; psql không cần key này.
+    if not env.get("NINEROUTER_API_KEY"):
+        env["NINEROUTER_API_KEY"] = "dummy"
     try:
-        for line in lines:
-            stream.write(line + "\n")
-            written += 1
-    finally:
-        if close:
-            stream.close()
-    return written
+        result = subprocess.run(
+            _psql_command(user, database),
+            input=f"BEGIN;\n{sql}COMMIT;\n",
+            text=True,
+            capture_output=True,
+            cwd=str(_REPO_ROOT),
+            env=env,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "không tìm thấy `docker`; cần docker compose để ghi Postgres"
+        ) from exc
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"psql thất bại (exit {result.returncode}): {result.stderr.strip()}"
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Sinh sự kiện có nhãn cho E2E")
-    parser.add_argument("--days", type=int, default=30)
-    parser.add_argument("--entities", type=int, default=5000)
-    parser.add_argument("--fraud-rate", type=float, default=0.02)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--sink", choices=("webhook", "mysql"), default="webhook")
-    parser.add_argument("--source-name", default="webhook-demo")
-    parser.add_argument(
-        "--url",
-        default=None,
-        help="mặc định http://localhost:8000/api/ingest/<source-name>",
+    parser = argparse.ArgumentParser(
+        description="Sinh dữ liệu nguồn shop.accounts / shop.transactions"
     )
     parser.add_argument(
-        "--token", default=None, help="Bearer token; mặc định đọc FRAUD_API_TOKEN"
+        "--count",
+        type=int,
+        default=BATCH_SIZE,
+        help=f"số giao dịch cần sinh; 0 = chạy mãi (mặc định {BATCH_SIZE})",
     )
-    parser.add_argument("--workers", type=int, default=8)
-    parser.add_argument("--table", default="events", help="bảng đích của sink mysql")
-    parser.add_argument("--out", default="seed/events.sql", help="file SQL của sink mysql")
-    parser.add_argument("--labels", default="labels.csv")
+    parser.add_argument(
+        "--accounts",
+        type=int,
+        default=DEFAULT_ACCOUNTS,
+        help=f"số account seed (mặc định {DEFAULT_ACCOUNTS})",
+    )
+    parser.add_argument(
+        "--rate",
+        type=float,
+        default=DEFAULT_RATE,
+        help=f"giao dịch/giây giữa hai batch, 0 = không chờ (mặc định {DEFAULT_RATE})",
+    )
+    parser.add_argument(
+        "--fraud-ratio",
+        type=float,
+        default=DEFAULT_FRAUD_RATIO,
+        help=f"tỉ lệ account có cặp gian lận mỗi batch (mặc định {DEFAULT_FRAUD_RATIO})",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="seed RNG (mặc định 42)")
     args = parser.parse_args(argv)
 
-    token = args.token or os.environ.get("FRAUD_API_TOKEN")
-    url = args.url or f"http://localhost:8000/api/ingest/{args.source_name}"
+    if args.count < 0:
+        parser.error("--count phải >= 0")
+    if args.accounts < 1:
+        parser.error("--accounts phải >= 1")
+    if not 0.0 <= args.fraud_ratio <= 1.0:
+        parser.error("--fraud-ratio phải trong [0, 1]")
+    if args.count == 0 and args.rate <= 0:
+        parser.error("--count 0 cần --rate > 0 để không vòng lặp không nghỉ")
 
-    labels_path = Path(args.labels)
-    labels_path.parent.mkdir(parents=True, exist_ok=True)
-    pairs = iter_dataset(
-        days=args.days,
-        entities=args.entities,
-        fraud_rate=args.fraud_rate,
-        seed=args.seed,
-    )
-    per_pattern = dict.fromkeys(PATTERN_ORDER, 0)
-    with labels_path.open("w", encoding="utf-8", newline="") as labels_file:
-        writer = csv.writer(labels_file)
-        writer.writerow(["entity_id", "event_id", "is_fraud", "pattern"])
+    rng = random.Random(args.seed)
+    now = datetime.now(timezone.utc)
+    accounts = generate_accounts(rng, args.accounts, now)
+    account_ids = [account.account_id for account in accounts]
+    user = os.environ.get("POSTGRES_USER", "fraud")
+    database = os.environ.get("POSTGRES_DB", "fraud")
 
-        def teed() -> Iterator[Event]:
-            for event, pattern in pairs:
-                if pattern is not None:
-                    writer.writerow([event.entity_id, event.event_id, True, pattern])
-                    per_pattern[pattern] += 1
-                yield event
+    write_sql(accounts_sql(accounts), user=user, database=database)
 
-        if args.sink == "webhook":
-            emitted = _emit_webhook(
-                (webhook_payload(event) for event in teed()), url, token, args.workers
-            )
-        else:
-            out = None if args.out == "-" else Path(args.out)
-            emitted = _emit_sql(
-                (insert_statement(event, args.table) for event in teed()), out
-            )
+    emitted = 0
+    while args.count == 0 or emitted < args.count:
+        batch = generate_batch(
+            rng, now, account_ids, fraud_ratio=args.fraud_ratio
+        )
+        if args.count:
+            batch = batch[: args.count - emitted]
+        write_sql(transactions_sql(batch), user=user, database=database)
+        emitted += len(batch)
+        if args.rate > 0 and (args.count == 0 or emitted < args.count):
+            time.sleep(len(batch) / args.rate)
 
-    total_labels = sum(per_pattern.values())
     print(
-        f"sink={args.sink} events={emitted} labels={total_labels} "
-        f"({', '.join(f'{k}={v}' for k, v in per_pattern.items())}) "
-        f"labels_file={labels_path}",
+        f"accounts={len(accounts)} transactions={emitted} seed={args.seed} "
+        f"fraud_ratio={args.fraud_ratio}",
         file=sys.stderr,
     )
     return 0

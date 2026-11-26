@@ -1,6 +1,6 @@
 COMPOSE = docker compose -f deploy/docker-compose.yml
 
-.PHONY: up down logs test lint smoke
+.PHONY: up down logs test lint smoke db-init
 
 up:
 	$(COMPOSE) up -d --build
@@ -10,6 +10,15 @@ down:
 
 logs:
 	$(COMPOSE) logs -f --tail=100
+
+# Volume pgdata đã tồn tại thì /docker-entrypoint-initdb.d không chạy lại;
+# target này nạp schema nguồn vào container đang chạy (idempotent nhờ IF NOT EXISTS).
+db-init:
+	@set -a && . ./deploy/.env && set +a && \
+		NINEROUTER_API_KEY=dummy $(COMPOSE) exec -T postgres psql \
+			-U "$${POSTGRES_USER:-fraud}" -d "$${POSTGRES_DB:-fraud}" \
+			-v ON_ERROR_STOP=1 -f - < deploy/postgres/init/02-source.sql
+	@echo "đã nạp deploy/postgres/init/02-source.sql"
 
 test:
 	@echo "chưa có test (plan v2 Task 2+)"
