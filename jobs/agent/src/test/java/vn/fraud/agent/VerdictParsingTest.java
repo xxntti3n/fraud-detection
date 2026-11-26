@@ -38,4 +38,17 @@ class VerdictParsingTest {
     assertEquals("error", Verdict.parse("{\"decision\":\"maybe\",\"confidence\":0.5}").decision);
     assertEquals("error", Verdict.parse("{\"decision\":\"legit\",\"confidence\":7}").decision);
   }
+
+  @Test
+  void reasonsAreCappedInCountAndLength() {
+    StringBuilder arr = new StringBuilder("[");
+    for (int i = 0; i < Verdict.MAX_REASONS + 5; i++) {
+      arr.append(i == 0 ? "" : ",").append('"').append("x".repeat(Verdict.MAX_REASON_CHARS * 3)).append('"');
+    }
+    arr.append(']');
+    Verdict v = Verdict.parse("{\"decision\":\"legit\",\"confidence\":0.9,\"reasons\":" + arr + "}");
+    assertEquals("legit", v.decision);
+    assertTrue(v.reasons.length() <= Verdict.MAX_REASONS * (Verdict.MAX_REASON_CHARS + 3) + 2, "" + v.reasons.length());
+    assertEquals(Verdict.MAX_REASONS, v.reasons.split("\",\"", -1).length);
+  }
 }

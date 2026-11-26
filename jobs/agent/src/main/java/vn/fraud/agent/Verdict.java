@@ -17,6 +17,9 @@ public final class Verdict {
   private static final Set<String> DECISIONS = Set.of("fraud", "legit");
   /** Số ký tự tối đa của lời gốc giữ lại trong reasons khi parse lỗi (đủ để debug, không phình bảng). */
   static final int RAW_KEEP_CHARS = 300;
+  /** Giới hạn reasons của LLM: số mục và số ký tự mỗi mục (LLM có thể trả dài bất kỳ). */
+  static final int MAX_REASONS = 10;
+  static final int MAX_REASON_CHARS = 300;
 
   private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -65,9 +68,14 @@ public final class Verdict {
   private static String reasonsOf(JsonNode node) throws Exception {
     List<String> out = new ArrayList<>();
     if (node != null && node.isArray()) {
-      node.forEach(n -> out.add(n.asText()));
+      for (JsonNode n : node) {
+        if (out.size() >= MAX_REASONS) {
+          break;
+        }
+        out.add(cap(n.asText()));
+      }
     } else if (node != null && node.isTextual()) {
-      out.add(node.asText());
+      out.add(cap(node.asText()));
     }
     return MAPPER.writeValueAsString(out);
   }
@@ -78,6 +86,10 @@ public final class Verdict {
     } catch (Exception e) {
       return new Verdict(ERROR, 0.0, "[]");
     }
+  }
+
+  private static String cap(String s) {
+    return s.length() <= MAX_REASON_CHARS ? s : s.substring(0, MAX_REASON_CHARS);
   }
 
   private static String truncate(String s) {

@@ -2,9 +2,9 @@ package vn.fraud.agent;
 
 import java.lang.reflect.Method;
 import org.apache.flink.agents.api.AgentsExecutionEnvironment;
+import org.apache.flink.agents.api.agents.Agent;
 import org.apache.flink.agents.api.agents.AgentExecutionOptions;
 import org.apache.flink.agents.api.resource.ResourceDescriptor;
-import org.apache.flink.agents.api.resource.ResourceName;
 import org.apache.flink.agents.api.resource.ResourceType;
 import org.apache.flink.agents.api.tools.Tool;
 import org.apache.flink.api.java.functions.KeySelector;
@@ -29,6 +29,7 @@ import org.apache.flink.types.Row;
  *   <li>{@code AGENT_STARTUP_MODE} chế độ đọc đầu vào của Fluss: earliest (mặc định) | latest | full
  *   <li>{@code AGENT_STARTUP_TIMESTAMP} epoch ms; có thì ghi đè AGENT_STARTUP_MODE và đọc từ mốc này
  *   <li>{@code AGENT_NUM_ASYNC_THREADS} số luồng gọi LLM/tool bất đồng bộ (mặc định 4)
+ *   <li>{@code AGENT_LLM_TIMEOUT_S} (mặc định 90) và {@code AGENT_LLM_MAX_RETRIES} (mặc định 1) cho mỗi lần gọi LLM
  * </ul>
  *
  * Tool đọc Postgres đọc {@code POSTGRES_JDBC_URL/USER/PASSWORD} trên TaskManager (xem {@link HistoryTool}).
@@ -79,9 +80,13 @@ public final class AgentJob {
     agentsEnv
         .getConfig()
         .set(AgentExecutionOptions.NUM_ASYNC_THREADS, Integer.parseInt(env("AGENT_NUM_ASYNC_THREADS", "4")));
+    // Lỗi gọi LLM đã được PinnedChatConnection đổi thành decision=error nên không tới đây. FAIL đặt tường
+    // minh cho phần còn lại (lỗi nội bộ/tool): to và dễ thấy; IGNORE sẽ bỏ im lặng input, RETRY chỉ gọi lại.
+    agentsEnv.getConfig().set(AgentExecutionOptions.ERROR_HANDLING_STRATEGY, Agent.ErrorHandlingStrategy.FAIL);
     agentsEnv.addResource(FraudReviewAgent.CONNECTION, ResourceType.CHAT_MODEL_CONNECTION, connection());
     Method history =
-        HistoryTool.class.getMethod("recentTransactions", String.class, Integer.class);
+        HistoryTool.class.getMethod(
+            "recentTransactions", String.class, Integer.class, String.class);
     agentsEnv.addResource("recentTransactions", ResourceType.TOOL, Tool.fromMethod(history));
 
     DataStream<Object> out =
@@ -112,16 +117,19 @@ public final class AgentJob {
     return "/*+ OPTIONS('scan.startup.mode'='" + env("AGENT_STARTUP_MODE", "earliest") + "') */";
   }
 
+  /** Giây tối đa cho một lần gọi LLM, và số lần SDK tự thử lại; đổi bằng env, không bao giờ vô hạn. */
+  static final String DEFAULT_LLM_TIMEOUT_S = "90";
+
+  static final String DEFAULT_LLM_MAX_RETRIES = "1";
+
   static ResourceDescriptor connection() {
-    ResourceDescriptor.Builder b =
-        ResourceDescriptor.Builder.newBuilder(ResourceName.ChatModel.OPENAI_COMPLETIONS_CONNECTION)
-            .addInitialArgument("api_key", requireEnv("LITELLM_API_KEY"))
-            .addInitialArgument("api_base_url", env("LITELLM_BASE_URL", "http://litellm:4000/v1"));
-    String timeout = System.getenv("AGENT_LLM_TIMEOUT_S");
-    if (timeout != null && !timeout.isBlank()) {
-      b.addInitialArgument("timeout", Integer.parseInt(timeout));
-    }
-    return b.build();
+    return ResourceDescriptor.Builder.newBuilder(PinnedChatConnection.class.getName())
+        .addInitialArgument("api_key", Env.require("LITELLM_API_KEY"))
+        .addInitialArgument("api_base_url", env("LITELLM_BASE_URL", "http://litellm:4000/v1"))
+        .addInitialArgument("timeout", Integer.parseInt(env("AGENT_LLM_TIMEOUT_S", DEFAULT_LLM_TIMEOUT_S)))
+        .addInitialArgument(
+            "max_retries", Integer.parseInt(env("AGENT_LLM_MAX_RETRIES", DEFAULT_LLM_MAX_RETRIES)))
+        .build();
   }
 
   static String modelAlias() {
@@ -133,15 +141,6 @@ public final class AgentJob {
   }
 
   private static String env(String key, String fallback) {
-    String v = System.getenv(key);
-    return v == null || v.isBlank() ? fallback : v;
-  }
-
-  private static String requireEnv(String key) {
-    String v = System.getenv(key);
-    if (v == null || v.isBlank()) {
-      throw new IllegalStateException("missing env " + key);
-    }
-    return v;
+    return Env.get(key, fallback);
   }
 }
