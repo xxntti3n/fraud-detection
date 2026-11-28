@@ -37,7 +37,7 @@ test-e2e:
 	uv run --no-project --with pytest pytest tests/test_detect_e2e.py tests/test_alerts_e2e.py -q
 
 lint:
-	@echo "chưa có lint (plan v2 Task 9)"
+	@echo "chưa có lint cho repo này (chưa cấu hình ruff/checkstyle)"
 
 # Smoke đầu-cuối thật (LLM thật, mất vài phút): `make smoke` hoặc `make smoke ARGS="--phase alerts"`.
 smoke:

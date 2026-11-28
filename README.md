@@ -10,7 +10,7 @@ Postgres (shop.*) -> Flink CDC -> Fluss -> tiering -> Iceberg (Lakekeeper + Silo
    SINK   (Flink SQL, ngưỡng cố định) -> Postgres shop.alerts
 ```
 
-- Dữ liệu vào bằng CDC từ Postgres; Fluss là nơi duy nhất job của mình ghi, Iceberg do tiering của Fluss cập nhật.
+- Dữ liệu vào bằng CDC từ Postgres; Job của mình không ghi Iceberg; Iceberg do tiering của Fluss cập nhật.
 - Agent chỉ nhận ca đã qua luật (DETECT), không nhận mọi giao dịch.
 - **Quyết định alert là ngưỡng cố định, không do LLM:** verdict `fraud` có `confidence >= ALERT_MIN_CONFIDENCE` (mặc định 0.8, `jobs/sql/params.env`) -> `alert`; còn lại xem `jobs/sql/30_alerts.sql`. `shop.alerts` không bao giờ hạ bậc (alert > review > dismiss).
 - UI làm lại là spec riêng, không thuộc phần này.
@@ -56,6 +56,8 @@ CI (`.github/workflows/ci.yml`) chỉ chạy hai job không cần stack: `agent`
 | Iceberg | 1.12.0 (Flink runtime), 1.10.1 (tiering Fluss) | `deploy/flink/Dockerfile` |
 | Lakekeeper | v0.15.1 | `deploy/docker-compose.yml` |
 | Trino | 484 | `deploy/docker-compose.yml` |
+| Silo (S3 cho lake) | `pgsty/silo:RELEASE.2026-11-12T00-00-00Z` | `deploy/docker-compose.yml` |
+| litellm | `ghcr.io/berriai/litellm:main-stable` (tag trôi, không pin cố định) | `deploy/docker-compose.yml` |
 | Postgres | 17 | `deploy/docker-compose.yml` |
 | Java | 17 (`maven.compiler.release`) | `jobs/pom.xml` |
 

@@ -41,7 +41,7 @@ Fluss
 Fluss  fluss.fraud.candidates  bảng log (chỉ thêm)  ← ca nghi ngờ + bằng chứng
    │
    ▼  Job AGENT (Flink Agents, Java)
-   keyed theo account_id, ReAct + tool tra lịch sử + output schema
+   keyed theo account_id, Agent tự viết + tool tra lịch sử; lời LLM qua Verdict.parse (xem §4)
    │
    ▼
 Fluss  fluss.fraud.verdicts    bảng log             ← decision, confidence, reasons
@@ -127,7 +127,7 @@ Số đo ngày 2026-11-26..28 trên Colima 6GiB. Số đo vận hành tổng h�
 | 7 | Đầu-cuối thật | `make smoke` chạy hai nửa: 2 account gian lận -> 2 alert (`fraud` 0.95) sau 29s, Trino = Postgres = 9 dòng, account bình thường không có alert. Một mẫu, không phải SLA | `docs/ops/runbook.md` mục 7 |
 | 8 | DETECT restart có savepoint không phát lại candidate | `COUNT(*)` / `COUNT(DISTINCT candidate_id)` = 152 / 75 trước và sau khôi phục | `docs/ops/runbook.md` mục 5 |
 
-### Bộ nhớ (đo, không vừa nếu chạy hết)
+### Bộ nhớ (ước tính cộng dồn không còn chỗ dự phòng)
 
 Fluss + Flink (ingest, tiering, DETECT, SINK, AGENT) + Lakekeeper + Silo + Trino + litellm **không chạy đồng thời trên máy 6GiB dùng chung** với các container `delibi-*`: cộng ước tính ~4,68GiB cho `fraud-*` và ~0,98GiB của container khác là ~5775MiB trên 5910MiB, không còn chỗ cho cache/kernel. Vì vậy smoke chạy hai nửa (Trino và litellm không cùng chạy). TaskManager 6 slot (5 job + 1 rảnh cho test e2e); số đo ở `docs/ops/runbook.md` mục 4. Ước tính cộng A + Trino chưa đo đồng thời.
 

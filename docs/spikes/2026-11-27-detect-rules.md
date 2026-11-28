@@ -95,7 +95,7 @@ thiếu biến thì dừng. Thêm `--@include <file>` (đường dẫn tương �
   dữ liệu đã bị tiering rồi xoá khỏi log (hết retention) sẽ không được đọc lại. Retention log Fluss: **chưa kiểm** (mặc định không xoá trong các lần thử ngắn này).
 - Gateway `UPDATE_AFTER`/`INSERT`: `rows()` của `scripts/run_sql.py` trả kind dạng chữ (`INSERT`, `UPDATE_AFTER`, `UPDATE_BEFORE`), không phải `+I`/`-U`; test lọc `INSERT`/`UPDATE_AFTER`.
 - Slot: ingest (2 vertex source + 2 sink), tiering và DETECT (5 vertex, parallelism 1) cùng với truy vấn đọc bounded của test cần nhiều slot hơn 2. Đổi `taskmanager.numberOfTaskSlots` 2 -> 4 trong `deploy/docker-compose.yml`
-  (bộ nhớ TM không đổi). Với 2-3 slot, job truy vấn của test rơi `NoResourceAvailableException: Could not acquire the minimum required resources`. Cần đo lại bộ nhớ khi chạy thêm AGENT (Task 6).
+  (bộ nhớ TM không đổi). Với 2-3 slot, job truy vấn của test rơi `NoResourceAvailableException: Could not acquire the minimum required resources`. Cần đo lại bộ nhớ khi chạy thêm AGENT (Task 6). (Cập nhật Task 8: TM nay 6 slot, xem `docs/ops/runbook.md`.)
 
 ## Bộ nhớ (6GiB Colima, đo lúc DETECT chạy cùng ingest + tiering)
 

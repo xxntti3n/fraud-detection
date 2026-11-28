@@ -34,6 +34,7 @@ Về chỉ-đọc: unit test chỉ kiểm thứ tự gọi trên kết nối gi�
 Chèn lại `candidate_id = t6-spike-1` (đúng như DETECT restart phát lại), AGENT mới nộp đọc từ mốc đó: litellm nhận thêm 2 lượt chat (8 -> 10 completion), và `verdicts` có **2 dòng cùng `verdict_id`** (`legit 0.85` rồi `legit 0.7`). Tức là: gọi LLM lặp lại, tốn tiền, và kết quả không tất định kể cả `temperature=0`. Không có dedup store (đúng chỉ thị). Task 7 phải upsert theo `verdict_id` và chấp nhận dòng sau thắng.
 
 > **Đính chính (Task 9):** "dòng sau thắng" không phải quyết định đã chốt. Task 7 chốt trigger đơn điệu trên `shop.alerts` (alert > review > dismiss, không bao giờ hạ bậc), xem `2026-11-27-sink-alerts.md` và spec mục 10.
+
 Lưu ý: ở lần chạy 2 job khởi động mới từ timestamp, nên chưa đo trường hợp một job đang chạy tự khôi phục từ checkpoint (Action State Store tắt: spec đã chấp nhận gọi lặp khi recovery).
 
 ## Bộ nhớ (`docker stats`, lúc AGENT + litellm đang chạy)
