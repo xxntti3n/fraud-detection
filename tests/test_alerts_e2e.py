@@ -79,7 +79,7 @@ class Env:
     def psql(self, sql: str) -> List[List[str]]:
         cmd = generator._psql_command(self.user, self.db) + ["-At", "-F", "|", "-c", sql]
         res = subprocess.run(cmd, capture_output=True, text=True, cwd=str(REPO_ROOT), check=False,
-                             env={**os.environ, "NINEROUTER_API_KEY": "dummy"})
+                             env={**os.environ, "NINEROUTER_API_KEY": generator.COMPOSE_PLACEHOLDER_KEY})
         if res.returncode != 0:
             raise RuntimeError("psql thất bại: %s" % res.stderr.strip())
         return [line.split("|") for line in res.stdout.splitlines() if line]

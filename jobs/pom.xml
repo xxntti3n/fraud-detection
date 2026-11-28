@@ -18,6 +18,7 @@
     <flink.version>2.2.1</flink.version>
     <junit.version>5.10.2</junit.version>
     <flink-agents.version>0.3.0</flink-agents.version>
+    <!-- = jackson.version của flink-agents-parent 0.3.0 (đã kiểm trong ~/.m2: flink-agents-0.3.0.pom dòng 48, import jackson-bom) -->
     <jackson.version>2.18.2</jackson.version>
   </properties>
 </project>

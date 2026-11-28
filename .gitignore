@@ -31,3 +31,6 @@ coverage/
 # Output của scripts/generator.py
 labels.csv
 seed/
+
+# Claude Code local
+.claude/

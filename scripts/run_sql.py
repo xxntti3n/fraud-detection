@@ -39,6 +39,10 @@ _ENV_FILE = _REPO_ROOT / "deploy" / ".env"
 _PARAMS_FILE = _REPO_ROOT / "jobs" / "sql" / "params.env"
 _INCLUDE = re.compile(r"^[ \t]*--@include[ \t]+(\S+)[ \t]*$", re.MULTILINE)
 _VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+# Tên biến mang bí mật: giá trị của chúng bị che khỏi lỗi Gateway (lỗi có thể in lại nguyên câu SQL đã thay biến).
+_SECRET_NAME = re.compile(r"PASSWORD|KEY|SECRET", re.IGNORECASE)
+# Giá trị ngắn hơn mốc này không che: che chuỗi 1-3 ký tự sẽ làm hỏng thông báo lỗi mà không bảo vệ được gì.
+_MIN_SECRET_LEN = 4
 
 
 def split_statements(sql: str) -> List[str]:
@@ -184,9 +188,22 @@ class Gateway:
         print("-- hết thời gian chờ (%.0fs), dừng đọc kết quả" % timeout_s)
 
 
-def _summarize_error(text: str) -> str:
-    """Gateway trả cả stack trace dạng một dòng; giữ dòng đầu và mọi `Caused by:` để thấy nguyên nhân gốc."""
+def redact_secrets(text: str, env: Dict[str, str]) -> str:
+    """Thay giá trị của biến PASSWORD/KEY/SECRET trong `env` bằng `***` (giá trị dài trước để không che dở)."""
+    values = {v for k, v in env.items() if _SECRET_NAME.search(k) and len(v) >= _MIN_SECRET_LEN}
+    for v in sorted(values, key=len, reverse=True):
+        text = text.replace(v, "***")
+    return text
+
+
+def _summarize_error(text: str, env: Optional[Dict[str, str]] = None) -> str:
+    """Gateway trả cả stack trace dạng một dòng; giữ dòng đầu và mọi `Caused by:` để thấy nguyên nhân gốc.
+
+    Che bí mật TRƯỚC khi cắt: lỗi Gateway có thể in lại câu SQL đã thay biến (vd. mật khẩu postgres-cdc).
+    """
     text = text.replace("\\n", "\n").replace("\\t", "\t")
+    if env:
+        text = redact_secrets(text, env)
     causes = [ln.strip() for ln in text.splitlines() if "Caused by:" in ln]
     head = text[:300].replace("\n", " ")
     return head + ("\n   " + "\n   ".join(causes) if causes else "")
@@ -218,7 +235,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 for row in gw.rows(sid, oid, args.timeout):
                     print("   " + " | ".join(str(x) for x in row))
             except RuntimeError as e:
-                print("!! " + _summarize_error(str(e)))
+                print("!! " + _summarize_error(str(e), env))
                 rc = 1
                 break
     finally:

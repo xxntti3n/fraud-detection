@@ -1,5 +1,7 @@
 # Spike — Flink 2.3 + Fluss 1.0.0 + SQL Gateway
 
+> Lưu ý (Task 9): spike lịch sử chạy Flink 2.3.0. Phiên bản đang dùng là Flink 2.2.1 (CDC và JDBC chưa có build 2.3), xem `deploy/flink/Dockerfile` và `docs/ops/runbook.md`.
+
 Ngày chạy: 2026-11-26 (giờ máy). Stack: `spike/docker-compose.yml`.
 Câu hỏi: 3 câu trong plan Task 0.
 

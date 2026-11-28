@@ -46,3 +46,17 @@ def test_read_sql_expands_includes_and_build_env_precedence(tmp_path):
     # biến môi trường truyền vào thắng file mặc định; không phụ thuộc deploy/.env hay giá trị mặc định cụ thể
     assert build_env({"BURST_MIN_COUNT": "9"})["BURST_MIN_COUNT"] == "9"
     assert "BURST_MIN_COUNT" in build_env({})
+
+
+def test_gateway_error_never_echoes_secret_values():
+    """Lỗi Gateway có thể in lại câu SQL đã thay biến: mật khẩu/khoá không được hiện ra."""
+    from scripts.run_sql import _summarize_error
+
+    env = {"POSTGRES_PASSWORD": "s3cr3t-pw", "LITELLM_MASTER_KEY": "sk-abc123", "POSTGRES_USER": "fraud"}
+    err = (
+        "POST /v1/sessions/x/statements -> HTTP 500: {\"errors\":[\"Could not execute CREATE TABLE ... "
+        "'password' = 's3cr3t-pw' ... Caused by: bad auth for sk-abc123\"]}"
+    )
+    out = _summarize_error(err, env)
+    assert "s3cr3t-pw" not in out and "sk-abc123" not in out
+    assert "***" in out and "Could not execute" in out

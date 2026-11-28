@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS fluss.fraud.transactions (
     WATERMARK FOR created_at AS created_at - INTERVAL '5' SECOND
 ) WITH (
     -- Tiering sang Iceberg do Fluss làm (code của mình không ghi Iceberg).
+    -- freshness 30s là mục tiêu, không phải bảo đảm đã đo (quan sát 17-50s, docs/ops/runbook.md mục 5).
     -- Bảng đã tồn tại KHÔNG có datalake thì CREATE ... IF NOT EXISTS là no-op im lặng: chạy
     -- ALTER TABLE fluss.fraud.transactions SET ('table.datalake.enabled'='true','table.datalake.freshness'='30s')
     -- (đã kiểm trên bảng thử, xem docs/spikes/2026-11-27-tiering-iceberg.md).

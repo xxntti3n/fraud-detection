@@ -30,7 +30,7 @@ Lịch sử ruling: bản đầu của task này chọn last-write-wins (đo 0.9
 
 - Trong khi test: `INSERT INTO fluss.fraud.verdicts` -> dòng `alerts` xuất hiện **1.5s** (đã gồm thời gian nộp job INSERT); (đo TRƯỚC khi có trigger, last-write-wins) bản trùng hạ `fraud 0.95 -> 0.5` hiện ở Postgres sau **7.4s** (một mẫu; JDBC flush + checkpoint 10s tuỳ pha), nâng lại 0.99 sau 1.9s. Sau khi có trigger hành vi đó bị chặn (test e2e: hạ bậc không đổi dòng). Một mẫu mỗi loại: chỉ là cỡ độ lớn, không phải SLA.
 - Dòng cũ từ các task trước (`t6fix-1`, `t6fix-2` -> `review`, `t6-spike-1` -> `dismiss` 0.7, ...) được đọc từ đầu log lúc job khởi động: 5 dòng `alerts` (3 `dismiss`, 2 `review`) khớp ánh xạ.
-- Test: lần đo đầu 13 test PASS trong 23s. Số hiện tại (`pytest --collect-only`, 2026-11-28): 14 test trong `tests/test_alerts_e2e.py`, 29 trong `tests/`; lần chạy e2e gần nhất 14/14 PASS (`docs/ops/runbook.md` mục 6).
+- Test: lần đo đầu 13 test PASS trong 23s. Số hiện tại (`pytest --collect-only`, 2026-11-28): 14 test trong `tests/test_alerts_e2e.py`, 30 trong `tests/` (sau Task 9); lần chạy e2e gần nhất 14/14 PASS (`docs/ops/runbook.md` mục 6).
 
 ## Chưa kiểm chứng
 

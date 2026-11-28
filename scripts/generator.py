@@ -59,6 +59,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 _COMPOSE_FILE = _REPO_ROOT / "deploy" / "docker-compose.yml"
 _ENV_FILE = _REPO_ROOT / "deploy" / ".env"
 _POSTGRES_SERVICE = "postgres"
+# WORKAROUND(compose requires NINEROUTER_API_KEY even for psql/config-only calls, remove when the variable is only required by the litellm service via a profile)
+COMPOSE_PLACEHOLDER_KEY = "dummy"
 
 
 @dataclass(frozen=True)
@@ -243,7 +245,7 @@ def _run_psql(command: list[str], sql: str) -> str:
     env = os.environ.copy()
     # Compose từ chối file có biến `:?` rỗng; psql không cần key này.
     if not env.get("NINEROUTER_API_KEY"):
-        env["NINEROUTER_API_KEY"] = "dummy"
+        env["NINEROUTER_API_KEY"] = COMPOSE_PLACEHOLDER_KEY
     try:
         result = subprocess.run(
             command,

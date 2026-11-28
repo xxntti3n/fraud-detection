@@ -1,6 +1,7 @@
 package vn.fraud.agent;
 
 import java.lang.reflect.Method;
+import java.util.function.UnaryOperator;
 import org.apache.flink.agents.api.AgentsExecutionEnvironment;
 import org.apache.flink.agents.api.agents.Agent;
 import org.apache.flink.agents.api.agents.AgentExecutionOptions;
@@ -26,7 +27,9 @@ import org.apache.flink.types.Row;
  *   <li>{@code LITELLM_BASE_URL} (mặc định {@code http://litellm:4000/v1}), {@code LITELLM_API_KEY} (bắt buộc)
  *   <li>{@code AGENT_MODEL} alias trong deploy/litellm/config.yaml (mặc định {@code fraud-judge}),
  *       {@code AGENT_TEMPERATURE} (mặc định 0)
- *   <li>{@code AGENT_STARTUP_MODE} chế độ đọc đầu vào của Fluss: earliest (mặc định) | latest | full
+ *   <li>{@code AGENT_STARTUP_MODE} chế độ đọc đầu vào của Fluss: earliest | latest | full. KHÔNG có mặc định:
+ *       phải đặt AGENT_STARTUP_MODE hoặc AGENT_STARTUP_TIMESTAMP, thiếu cả hai thì job không chạy
+ *       (earliest đọc lại mọi candidate cũ qua LLM)
  *   <li>{@code AGENT_STARTUP_TIMESTAMP} epoch ms; có thì ghi đè AGENT_STARTUP_MODE và đọc từ mốc này
  *   <li>{@code AGENT_NUM_ASYNC_THREADS} số luồng gọi LLM/tool bất đồng bộ (mặc định 4)
  *   <li>{@code AGENT_LLM_TIMEOUT_S} (mặc định 90) và {@code AGENT_LLM_MAX_RETRIES} (mặc định 1) cho mỗi lần gọi LLM
@@ -66,6 +69,7 @@ public final class AgentJob {
   private AgentJob() {}
 
   public static void main(String[] args) throws Exception {
+    String startup = startupHint(System::getenv); // lỗi sớm, trước khi đụng cluster
     StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
     StreamTableEnvironment tableEnv = StreamTableEnvironment.create(env);
 
@@ -73,7 +77,7 @@ public final class AgentJob {
         "CREATE CATALOG IF NOT EXISTS fluss WITH ('type'='fluss','bootstrap.servers'='"
             + env("FLUSS_BOOTSTRAP", "fluss-coordinator:9123")
             + "')");
-    Table candidates = tableEnv.sqlQuery("SELECT * FROM fluss.fraud.candidates " + startupHint());
+    Table candidates = tableEnv.sqlQuery("SELECT * FROM fluss.fraud.candidates " + startup);
 
     AgentsExecutionEnvironment agentsEnv =
         AgentsExecutionEnvironment.getExecutionEnvironment(env, tableEnv);
@@ -106,15 +110,24 @@ public final class AgentJob {
         .ifPresent(c -> System.out.println("submitted job " + c.getJobID()));
   }
 
-  /** Điểm bắt đầu đọc candidates; có AGENT_STARTUP_TIMESTAMP (epoch ms) thì đọc từ mốc đó. */
-  static String startupHint() {
-    String ts = System.getenv("AGENT_STARTUP_TIMESTAMP");
+  /**
+   * Điểm bắt đầu đọc candidates: AGENT_STARTUP_TIMESTAMP (epoch ms) thắng AGENT_STARTUP_MODE. Thiếu cả hai thì
+   * lỗi, không chọn mặc định âm thầm.
+   */
+  static String startupHint(UnaryOperator<String> getenv) {
+    String ts = getenv.apply("AGENT_STARTUP_TIMESTAMP");
     if (ts != null && !ts.isBlank()) {
       return "/*+ OPTIONS('scan.startup.mode'='timestamp','scan.startup.timestamp'='"
           + Long.parseLong(ts.trim())
           + "') */";
     }
-    return "/*+ OPTIONS('scan.startup.mode'='" + env("AGENT_STARTUP_MODE", "earliest") + "') */";
+    String mode = getenv.apply("AGENT_STARTUP_MODE");
+    if (mode == null || mode.isBlank()) {
+      throw new IllegalStateException(
+          "AGENT_STARTUP_TIMESTAMP (epoch ms) hoặc AGENT_STARTUP_MODE (earliest|latest|full) phải được đặt:"
+              + " không có mặc định vì earliest đọc lại mọi candidate cũ qua LLM");
+    }
+    return "/*+ OPTIONS('scan.startup.mode'='" + mode.trim() + "') */";
   }
 
   /** Giây tối đa cho một lần gọi LLM, và số lần SDK tự thử lại; đổi bằng env, không bao giờ vô hạn. */

@@ -11,6 +11,7 @@ down:
 logs:
 	$(COMPOSE) logs -f --tail=100
 
+# WORKAROUND(compose requires NINEROUTER_API_KEY even for psql/config-only calls, remove when the variable is only required by the litellm service via a profile)
 # Volume pgdata đã tồn tại thì /docker-entrypoint-initdb.d không chạy lại;
 # target này nạp schema nguồn + bảng alerts vào container đang chạy (idempotent nhờ IF NOT EXISTS).
 db-init:
