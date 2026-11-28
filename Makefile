@@ -1,6 +1,6 @@
 COMPOSE = docker compose -f deploy/docker-compose.yml
 
-.PHONY: up down logs test test-e2e lint smoke db-init
+.PHONY: up down logs test test-py test-java test-e2e lint smoke db-init
 
 up:
 	$(COMPOSE) up -d --build
@@ -23,8 +23,13 @@ db-init:
 		done
 
 # Test không cần stack: generator, run_sql, logic thuần của smoke (pytest) + test đơn vị của job AGENT (Maven).
-test:
+# CI chạy test-py và `mvn -B test` ở hai job riêng (.github/workflows/ci.yml).
+test: test-py test-java
+
+test-py:
 	uv run --no-project --with pytest pytest tests/test_generator.py tests/test_run_sql.py tests/test_smoke.py -q
+
+test-java:
 	cd jobs/agent && mvn -o -q test
 
 # E2E: cần stack chạy + job DETECT/SINK RUNNING + 1 slot rảnh (docs/ops/runbook.md). Ghi dữ liệu thật vào stack.
