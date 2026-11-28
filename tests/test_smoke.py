@@ -17,7 +17,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts import generator  # noqa: E402
-from scripts.smoke import build_scenario, missing_accounts, poll  # noqa: E402
+from scripts.smoke import build_scenario, errored_accounts, is_error_verdict, missing_accounts, poll  # noqa: E402
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 BURST_MIN_COUNT = 5
@@ -38,6 +38,19 @@ def test_scenario_labels_fraud_accounts_and_keeps_normal_accounts_below_burst() 
 
 def test_missing_accounts_reports_only_absent_ones() -> None:
     assert missing_accounts(["a", "b"], [["a", "alert", "0.9"]]) == ["b"]
+
+def test_error_verdict_rows_fail_the_llm_leg_but_threshold_outcomes_do_not() -> None:
+    # SINK maps decision=error (confidence 0) and NULL confidence to review; psql -At prints NULL as "".
+    assert is_error_verdict("review", "0") and is_error_verdict("review", "")
+    # Outcomes of the threshold (not the smoke's business): alert, dismiss, and a real review (fraud below threshold).
+    assert not is_error_verdict("alert", "0.95")
+    assert not is_error_verdict("dismiss", "0.85")
+    assert not is_error_verdict("review", "0.6")
+
+    rows = [["a", "review", "0"], ["b", "review", ""], ["c", "alert", "0.9"], ["d", "review", "0.6"]]
+    assert errored_accounts(["a", "b", "c", "d", "e"], rows) == ["a", "b"]  # "e" has no row: missing, not errored
+    # An account with one real verdict among error rows is not a broken LLM leg.
+    assert errored_accounts(["a"], [["a", "review", "0"], ["a", "alert", "0.9"]]) == []
 
 def test_poll_returns_value_and_stops_at_deadline() -> None:
     attempts = iter([None, None, "ok"])

@@ -137,6 +137,22 @@ def missing_accounts(expected: Sequence[str], rows: Sequence[Sequence[str]]) -> 
     seen = {row[0] for row in rows}
     return [account for account in expected if account not in seen]
 
+def is_error_verdict(status: str, confidence: str) -> bool:
+    """Dòng alerts sinh từ verdict `error` (LLM chưa có kết luận): `review` với confidence 0 hoặc NULL.
+
+    SINK chỉ ánh xạ ra `review` cho decision error/lạ/NULL (jobs/sql/30_alerts.sql); psql -At in NULL thành chuỗi rỗng.
+    """
+    return status == "review" and (confidence == "" or float(confidence) == 0.0)
+
+def errored_accounts(expected: Sequence[str], rows: Sequence[Sequence[str]]) -> List[str]:
+    """Account trong `expected` có dòng alerts nhưng TẤT CẢ đều là verdict error (nhánh LLM hỏng, không phải kết luận)."""
+    return [
+        account
+        for account in expected
+        if (own := [row for row in rows if row[0] == account])
+        and all(is_error_verdict(row[1], row[2]) for row in own)
+    ]
+
 def _like(prefix: str) -> str:
     return "account_id LIKE '%s%%'" % prefix
 
@@ -224,27 +240,34 @@ class Smoke:
                 self.alert_timeout_s, missing_accounts(scenario.fraud_accounts, last), last))
         log("fraud-alerts: đủ dòng sau %.0fs" % (time.monotonic() - started))
         for account, status, confidence in rows:
-            log("  %s -> status=%s confidence=%s" % (account, status, confidence))
-            if status == "review" and float(confidence) == 0.0:
-                log("  WARN: %s là verdict error (LLM chưa có kết luận), không phải kết luận" % account)
+            log("  %s -> status=%s confidence=%s" % (account, status, confidence or "NULL"))
+        errored = errored_accounts(scenario.fraud_accounts, rows)
+        if errored:
+            raise SmokeFailure(STEP_ALERTS, "chỉ có verdict error (review, confidence 0/NULL) cho %s: nhánh LLM hỏng "
+                               "(kiểm litellm / khoá upstream); hiện có: %r" % (errored, rows))
 
     def wait_lake_parity(self, scenario: Scenario) -> None:
         expected = self.pg_count("shop.transactions", scenario.prefix)
+        if expected == 0:
+            raise SmokeFailure(STEP_LAKE, "Postgres không có giao dịch nào với tiền tố %s (run-id sai hoặc đã dọn)" % scenario.prefix)
         started = time.monotonic()
-        last_seen = -1
+        last_seen: Optional[int] = None
+        last_error = ""
 
         def probe() -> Optional[int]:
-            nonlocal last_seen
+            nonlocal last_seen, last_error
             try:
                 last_seen = self.trino_scalar(
                     "SELECT count(*) FROM %s WHERE %s" % (LAKE_TABLE, _like(scenario.prefix)))
             except (urllib.error.URLError, OSError, RuntimeError) as exc:
-                raise SmokeFailure(STEP_LAKE, "Trino %s không trả lời được: %s" % (self.trino_url, exc))
+                last_error = str(exc)  # Trino còn khởi động / lỗi thoáng qua: thử lại tới hết hạn
+                return None
             return last_seen if last_seen == expected else None
 
         if poll(probe, self.lake_timeout_s, self.interval_s) is None:
-            raise SmokeFailure(STEP_LAKE, "sau %.0fs Trino %s có %d dòng, Postgres có %d" % (
-                self.lake_timeout_s, LAKE_TABLE, last_seen, expected))
+            raise SmokeFailure(STEP_LAKE, "sau %.0fs Trino %s có %s dòng, Postgres có %d%s" % (
+                self.lake_timeout_s, LAKE_TABLE, "chưa đọc được" if last_seen is None else last_seen, expected,
+                "; lỗi Trino gần nhất: " + last_error if last_error else ""))
         log("lake-parity: Trino = Postgres = %d dòng sau %.0fs" % (expected, time.monotonic() - started))
 
     def check_normal_quiet(self, scenario: Scenario) -> None:

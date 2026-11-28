@@ -64,7 +64,7 @@ fi
 # 4. RAM khả dụng của VM: chỉ cảnh báo (số đo thật nằm ở runbook), không chặn.
 if command -v colima >/dev/null 2>&1; then
   free_mib="$(colima ssh -- free -m 2>/dev/null | awk '/^Mem:/ {print $7}')" || free_mib=""
-  if [[ -n "$free_mib" && "$free_mib" -lt "$SMOKE_MIN_FREE_MIB" ]]; then
+  if [[ "$free_mib" =~ ^[0-9]+$ ]] && [[ "$free_mib" -lt "$SMOKE_MIN_FREE_MIB" ]]; then
     echo "WARN: VM docker chỉ còn ${free_mib}MiB RAM khả dụng (< ${SMOKE_MIN_FREE_MIB}); container có thể bị OOM-kill giữa chừng" >&2
   fi
 fi
