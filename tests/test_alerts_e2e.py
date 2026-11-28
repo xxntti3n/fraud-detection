@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -126,7 +127,7 @@ def _require_sink_running(env: Dict[str, str]) -> None:
 def env():
     e = Env()
     _require_sink_running(e.env)
-    prefix = "t7-%d-" % int(time.time())
+    prefix = "t7-%s-" % uuid.uuid4().hex[:12]
     e.prefix = prefix
     try:
         yield e
@@ -137,32 +138,38 @@ def env():
 def _threshold(env: Env) -> float:
     return float(env.env["ALERT_MIN_CONFIDENCE"])
 
-# (id suffix, decision, confidence offset từ ngưỡng | None, status mong đợi). Offset None = NULL confidence.
+# (id suffix, decision, confidence, status mong đợi). Confidence: float = giá trị tuyệt đối; ("thr", d) = ngưỡng + d;
+# None = NULL.
 CASES = [
-    ("fraud-above", "fraud", EPS, "alert"),
-    ("fraud-equal", "fraud", 0.0, "alert"),  # đúng bằng ngưỡng: >= nên là alert
-    ("fraud-below", "fraud", -EPS, "review"),
+    ("fraud-above", "fraud", ("thr", EPS), "alert"),
+    ("fraud-equal", "fraud", ("thr", 0.0), "alert"),  # đúng bằng ngưỡng: >= nên là alert
+    ("fraud-below", "fraud", ("thr", -EPS), "review"),
     ("error", "error", None, "review"),
-    ("error-zero", "error", -1.0, "review"),  # AGENT ghi confidence=0 cho error
-    ("legit-high", "legit", EPS, "dismiss"),
-    ("legit-low", "legit", -0.7, "dismiss"),
-    ("unknown-decision", "maybe", EPS, "review"),  # decision lạ: không được im lặng dismiss
+    ("error-zero", "error", 0.0, "review"),  # AGENT ghi confidence=0 cho error (giá trị tuyệt đối)
+    ("legit-high", "legit", ("thr", EPS), "dismiss"),
+    ("legit-low", "legit", 0.1, "dismiss"),
+    ("unknown-decision", "maybe", ("thr", EPS), "review"),  # decision lạ: không được im lặng dismiss
     ("fraud-null-conf", "fraud", None, "review"),
     ("legit-null-conf", "legit", None, "review"),  # NULL confidence: không dismiss
-    ("null-decision", None, EPS, "review"),
+    ("null-decision", None, ("thr", EPS), "review"),
 ]
+
+def _conf(thr: float, spec) -> Optional[float]:
+    if spec is None or isinstance(spec, float):
+        return spec
+    return round(thr + spec[1], 6)
 
 @pytest.fixture(scope="module")
 def mapped(env: Env) -> Dict[str, List[str]]:
     thr = _threshold(env)
-    rows = [("%s%s" % (env.prefix, s), d, None if off is None else round(thr + off, 6)) for s, d, off, _ in CASES]
+    rows = [("%s%s" % (env.prefix, s), d, _conf(thr, c)) for s, d, c, _ in CASES]
     env.insert_verdicts(rows)
     return env.wait_alerts(env.prefix, [r[0] for r in rows])
 
-@pytest.mark.parametrize("suffix,decision,offset,expected", CASES, ids=[c[0] for c in CASES])
-def test_status_mapping(env: Env, mapped, suffix: str, decision, offset, expected: str) -> None:
+@pytest.mark.parametrize("suffix,decision,conf,expected", CASES, ids=[c[0] for c in CASES])
+def test_status_mapping(env: Env, mapped, suffix: str, decision, conf, expected: str) -> None:
     row = mapped["%s%s" % (env.prefix, suffix)]
-    assert row[0] == expected, "decision=%r offset=%r -> %r, mong đợi %r" % (decision, offset, row[0], expected)
+    assert row[0] == expected, "decision=%r conf=%r -> %r, mong đợi %r" % (decision, conf, row[0], expected)
 
 def test_alert_row_carries_confidence_and_time(env: Env, mapped) -> None:
     status, confidence, account, has_created = mapped["%sfraud-above" % env.prefix]
@@ -170,16 +177,35 @@ def test_alert_row_carries_confidence_and_time(env: Env, mapped) -> None:
     assert account == "%sfraud-above-acct" % env.prefix
     assert has_created == "t"
 
-def test_duplicate_verdict_is_one_row_last_write_wins(env: Env) -> None:
-    """Ruling: dòng verdict sau thắng (upsert last-write-wins), luôn đúng một dòng cho mỗi verdict_id."""
+def _settle(env: Env) -> None:
+    """Đợi SINK xử lý hết một lượt ghi: chèn thêm một verdict mốc `fraud` và đợi nó hiện ra thì mọi dòng chèn trước
+    đó (cùng bucket, đọc theo thứ tự log) đã được ghi."""
+    marker = "%smarker-%s" % (env.prefix, uuid.uuid4().hex[:8])
+    env.insert_verdicts([(marker, "fraud", 1.0)])
+    env.wait_alerts(env.prefix, [marker])
+
+def test_monotonic_status_and_one_row_per_id(env: Env) -> None:
+    """Ruling: không bao giờ hạ bậc (trigger shop.alerts_keep_highest_status). Hạ bậc -> dòng cũ nguyên vẹn;
+    nâng bậc -> áp dụng; cùng bậc đổi confidence -> áp dụng; luôn đúng một dòng cho mỗi verdict_id."""
     thr = _threshold(env)
-    same, changed = "%sdup-same" % env.prefix, "%sdup-changed" % env.prefix
-    env.insert_verdicts([(same, "fraud", round(thr + EPS, 6)), (changed, "fraud", round(thr + EPS, 6))])
-    env.wait_alerts(env.prefix, [same, changed], lambda i, r: r[0] == "alert")
-    # Phát lại (DETECT restart): cùng id; một bản y hệt, một bản confidence đổi xuống dưới ngưỡng.
-    env.insert_verdicts([(same, "fraud", round(thr + EPS, 6)), (changed, "fraud", round(thr - EPS, 6))])
-    got = env.wait_alerts(env.prefix, [changed], lambda i, r: r[0] == "review")
-    count = env.psql("SELECT count(*) FROM %s WHERE alert_id IN ('%s','%s')" % (ALERTS_TABLE, same, changed))
-    assert count == [["2"]], "mỗi verdict_id đúng một dòng, thấy %r" % count
-    assert got[same][0] == "alert", "bản trùng y hệt không đổi trạng thái"
-    assert got[changed][0] == "review", "bản sau (confidence thấp hơn) thắng"
+    hi, lo = round(thr + EPS, 6), round(thr - EPS, 6)
+    p = env.prefix
+    down, up, same = p + "mono-down", p + "mono-up", p + "mono-same"
+    env.insert_verdicts([(down, "fraud", hi), (up, "fraud", lo), (same, "fraud", hi)])
+    env.wait_alerts(p, [down, up, same])
+    # Phát lại (DETECT restart -> AGENT chấm lại): fraud->legit, review->alert, alert->alert với confidence khác.
+    env.insert_verdicts([(down, "legit", 0.1), (up, "fraud", hi), (same, "fraud", 0.99)])
+    got = env.wait_alerts(p, [up, same], lambda i, r: (i == up and r[0] == "alert") or (i == same and r[1] == "0.99"))
+    _settle(env)
+    got = env.alerts(p)
+    assert got[down][:2] == ["alert", str(hi)], "hạ bậc phải giữ nguyên dòng cũ (status và confidence), thấy %r" % got[down]
+    assert got[up][0] == "alert", "nâng bậc review -> alert phải áp dụng"
+    assert got[same][:2] == ["alert", "0.99"], "cùng bậc đổi confidence phải áp dụng"
+    count = env.psql("SELECT count(*) FROM %s WHERE alert_id IN ('%s','%s','%s')" % (ALERTS_TABLE, down, up, same))
+    assert count == [["3"]], "mỗi verdict_id đúng một dòng, thấy %r" % count
+
+def test_alerts_table_not_published_to_cdc(env: Env) -> None:
+    """shop.alerts không được vào shop_publication (không chảy ngược vào ingest)."""
+    rows = env.psql("SELECT tablename FROM pg_publication_tables WHERE pubname = 'shop_publication' ORDER BY 1")
+    assert rows, "shop_publication phải có bảng (accounts, transactions)"
+    assert ["alerts"] not in rows, "shop.alerts lọt vào shop_publication: %r" % rows

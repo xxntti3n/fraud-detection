@@ -17,7 +17,7 @@ ARG JDBC_VERSION=4.1.0-2.2
 ARG PG_DRIVER_VERSION=42.7.7
 # WORKAROUND(flink-connector-jdbc-core 4.1.0-2.2 khai openlineage-java làm dependency nhưng jar jdbc-core/jdbc-postgres không
 # bundle nó: SQL Gateway lỗi "NoClassDefFoundError io/openlineage/client/utils/jdbc/JdbcExtractor" khi nộp INSERT vào sink jdbc,
-# xem docs/spikes/2026-11-27-sink-alerts.md; bỏ khi connector JDBC bundle/shade lineage hoặc docs chỉ cách khác).
+# xem docs/spikes/2026-11-27-sink-alerts.md; remove when `flink-connector-jdbc-core` bản mới hơn 4.1.0-2.2 nộp được INSERT sink jdbc từ SQL Gateway khi xoá dòng fetch openlineage-java khỏi image: thử bằng build không có jar đó).
 # Phiên bản = openlineage.version trong flink-connector-jdbc-parent 4.1.0-2.2.
 ARG OPENLINEAGE_VERSION=1.32.0
 # Iceberg Flink runtime không bundle Hadoop, nhưng catalog Iceberg vẫn cần

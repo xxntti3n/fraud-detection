@@ -18,7 +18,8 @@ db-init:
 		for f in 02-source.sql 03-alerts.sql; do \
 			NINEROUTER_API_KEY=dummy $(COMPOSE) exec -T postgres psql \
 				-U "$${POSTGRES_USER:-fraud}" -d "$${POSTGRES_DB:-fraud}" \
-				-v ON_ERROR_STOP=1 -f - < deploy/postgres/init/$$f && echo "đã nạp deploy/postgres/init/$$f"; \
+				-v ON_ERROR_STOP=1 -f - < deploy/postgres/init/$$f || exit 1; \
+			echo "đã nạp deploy/postgres/init/$$f"; \
 		done
 
 test:

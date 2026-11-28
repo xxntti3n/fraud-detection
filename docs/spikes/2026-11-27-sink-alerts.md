@@ -5,15 +5,16 @@ Flink 2.2.1, Fluss 1.0.0, connector JDBC `4.1.0-2.2` + driver `postgresql 42.7.7
 
 ## Kết luận
 
-- JDBC sink upsert theo `PRIMARY KEY (alert_id) NOT ENFORCED` chạy được: mỗi `verdict_id` đúng một dòng, đo cả bản trùng y hệt lẫn bản trùng đổi confidence.
+- JDBC sink upsert theo `PRIMARY KEY (alert_id) NOT ENFORCED` chạy được: mỗi `verdict_id` đúng một dòng; bậc không bao giờ giảm nhờ trigger (xem Ruling).
 - Ánh xạ trạng thái do `CASE` trong SQL, ngưỡng `ALERT_MIN_CONFIDENCE` (mặc định `0.8`, khai MỘT lần ở `jobs/sql/params.env`):
   `fraud AND confidence >= ngưỡng` -> `alert`; `legit` có confidence -> `dismiss`; MỌI trường hợp khác -> `review`
   (fraud dưới ngưỡng, `error`, decision lạ, decision NULL, confidence NULL). Chọn `ELSE review` thay vì `ELSE dismiss`: dữ liệu bất thường tới người duyệt, không bị đóng im lặng.
   Biên: confidence đúng bằng ngưỡng -> `alert` (đã test).
 - `shop.alerts` KHÔNG vào CDC: `shop_publication` liệt kê tường minh `shop.accounts, shop.transactions`, job ingest dùng publication đó với `autocreate.mode=disabled`. Đã đối chiếu `pg_publication_tables`: `shop.alerts` chỉ nằm trong `dbz_publication` (FOR ALL TABLES, còn sót từ v1, không có slot nào dùng; slot đang hoạt động là `fraud_accounts`, `fraud_transactions`, đều dùng `shop_publication`).
 
-**Ruling: dòng verdict đến sau thắng (last-write-wins) — đó là hành vi mặc định của upsert, không thêm state/điều kiện — nếu sai: một bản chấm lại (candidate phát lại) có thể hạ `alert` xuống `review` (đo: 0.95 -> 0.5 thành `review`), hoặc xuống `dismiss` nếu LLM đổi `fraud` thành `legit`; giá là bỏ sót một alert có thể đã đúng, nhưng chỉ khi AGENT thực sự chấm lại và kết luận mới thấp hơn.**
-Cân nhắc phương án "không bao giờ hạ alert": cần so sánh với dòng cũ (trigger Postgres hoặc `ON CONFLICT ... WHERE` mà JDBC sink của Flink không sinh được), thêm một bộ phận chỉ để che sự không tất định của LLM; chưa có dữ liệu cho thấy bản sau kém tin cậy hơn bản trước, nên không làm. Thứ tự "sau" là thứ tự log Fluss (bảng 1 bucket). Đọc lại từ đầu (restart không savepoint) cho ra cùng trạng thái cuối vì replay theo đúng thứ tự log.
+**Ruling: không bao giờ hạ bậc (monotonic guard) — trigger Postgres `BEFORE UPDATE` trên `shop.alerts` (`03-alerts.sql`) trả `OLD` khi bậc mới thấp hơn bậc hiện tại (alert > review > dismiss); bằng hoặc cao hơn thì áp dụng — vì bỏ sót gian lận là lỗi đắt còn alert sai người duyệt đóng rẻ, và phát lại là việc thường xuyên (mỗi lần nộp lại DETECT phát lại candidate, AGENT chấm lại; cùng candidate đã ra 0.85 rồi 0.7, không tất định kể cả temperature=0) — cái giá nếu sai: verdict được sửa đúng (vd. fraud -> legit) không tự gỡ alert, phải tắt trigger rồi UPDATE tay (`ALTER TABLE shop.alerts DISABLE TRIGGER trg_alerts_keep_highest_status`). Owner có thể muốn last-write-wins thuần hoặc đường gỡ tường minh: ghi ở spec mục 10 như quyết định còn mở.**
+Trigger trả `OLD` nguyên dòng nên `status`, `confidence`, `reasons`, `created_at` luôn khớp nhau (không trộn confidence mới với status cũ). Hệ quả: dòng `review` có thể bị nâng lên `alert` bởi bản chấm lại cao hơn; hai bản cùng bậc thì bản sau thắng (confidence/reasons mới).
+Lịch sử ruling: bản đầu của task này chọn last-write-wins (đo 0.95 -> 0.5 hạ `alert` xuống `review`; fraud -> legit sẽ im lặng thành `dismiss`, không còn bản ghi bậc trước). Review chỉ ra lý do "JDBC sink không sinh được ON CONFLICT ... WHERE" không đúng vì trigger nằm ở Postgres, và "không có dữ liệu" mâu thuẫn với 0.85 vs 0.7 của S4; đã đổi.
 `created_at` = `decided_at` của dòng verdict đang thắng (không phải giờ chèn): replay không làm trôi thời điểm quyết định.
 
 ## Phát hiện khi chạy (lỗi thật)
@@ -26,7 +27,7 @@ Cân nhắc phương án "không bao giờ hạ alert": cần so sánh với dò
 
 ## Đo
 
-- Trong khi test: `INSERT INTO fluss.fraud.verdicts` -> dòng `alerts` xuất hiện **1.5s** (đã gồm thời gian nộp job INSERT); bản trùng hạ `fraud 0.95 -> 0.5` hiện ở Postgres sau **7.4s** (một mẫu; JDBC flush + checkpoint 10s tuỳ pha), nâng lại 0.99 sau 1.9s. Một mẫu mỗi loại: chỉ là cỡ độ lớn, không phải SLA.
+- Trong khi test: `INSERT INTO fluss.fraud.verdicts` -> dòng `alerts` xuất hiện **1.5s** (đã gồm thời gian nộp job INSERT); (đo TRƯỚC khi có trigger, last-write-wins) bản trùng hạ `fraud 0.95 -> 0.5` hiện ở Postgres sau **7.4s** (một mẫu; JDBC flush + checkpoint 10s tuỳ pha), nâng lại 0.99 sau 1.9s. Sau khi có trigger hành vi đó bị chặn (test e2e: hạ bậc không đổi dòng). Một mẫu mỗi loại: chỉ là cỡ độ lớn, không phải SLA.
 - Dòng cũ từ các task trước (`t6fix-1`, `t6fix-2` -> `review`, `t6-spike-1` -> `dismiss` 0.7, ...) được đọc từ đầu log lúc job khởi động: 5 dòng `alerts` (3 `dismiss`, 2 `review`) khớp ánh xạ.
 - Test: 13 test (`tests/test_alerts_e2e.py`) PASS trong 23s; toàn bộ `tests/` 24 PASS.
 
