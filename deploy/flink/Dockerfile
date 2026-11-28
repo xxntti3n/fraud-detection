@@ -15,6 +15,11 @@ ARG ICEBERG_FLUSS_VERSION=1.10.1
 ARG CDC_VERSION=3.7.0-2.2
 ARG JDBC_VERSION=4.1.0-2.2
 ARG PG_DRIVER_VERSION=42.7.7
+# WORKAROUND(flink-connector-jdbc-core 4.1.0-2.2 khai openlineage-java làm dependency nhưng jar jdbc-core/jdbc-postgres không
+# bundle nó: SQL Gateway lỗi "NoClassDefFoundError io/openlineage/client/utils/jdbc/JdbcExtractor" khi nộp INSERT vào sink jdbc,
+# xem docs/spikes/2026-11-27-sink-alerts.md; bỏ khi connector JDBC bundle/shade lineage hoặc docs chỉ cách khác).
+# Phiên bản = openlineage.version trong flink-connector-jdbc-parent 4.1.0-2.2.
+ARG OPENLINEAGE_VERSION=1.32.0
 # Iceberg Flink runtime không bundle Hadoop, nhưng catalog Iceberg vẫn cần
 # org.apache.hadoop.conf.Configuration khi khởi tạo FileIO.
 ARG HADOOP_VERSION=3.4.1
@@ -34,6 +39,7 @@ RUN set -eux; \
     fetch "$MAVEN/org/apache/flink/flink-connector-jdbc-core/$JDBC_VERSION/flink-connector-jdbc-core-$JDBC_VERSION.jar"; \
     fetch "$MAVEN/org/apache/flink/flink-connector-jdbc-postgres/$JDBC_VERSION/flink-connector-jdbc-postgres-$JDBC_VERSION.jar"; \
     fetch "$MAVEN/org/postgresql/postgresql/$PG_DRIVER_VERSION/postgresql-$PG_DRIVER_VERSION.jar"; \
+    fetch "$MAVEN/io/openlineage/openlineage-java/$OPENLINEAGE_VERSION/openlineage-java-$OPENLINEAGE_VERSION.jar"; \
     fetch "$MAVEN/org/apache/hadoop/hadoop-client-api/$HADOOP_VERSION/hadoop-client-api-$HADOOP_VERSION.jar"; \
     fetch "$MAVEN/org/apache/hadoop/hadoop-client-runtime/$HADOOP_VERSION/hadoop-client-runtime-$HADOOP_VERSION.jar"; \
     ls -l "$lib"
