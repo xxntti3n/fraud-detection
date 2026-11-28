@@ -119,7 +119,7 @@ không đổi phiên bản Flink/Fluss/Iceberg-flink-runtime.
   `IllegalStateException: The "before" field of UPDATE/DELETE message is null, please check the Postgres table has been set REPLICA IDENTITY to FULL level ... ALTER TABLE shop.accounts REPLICA IDENTITY FULL`.
   Sửa: thêm `ALTER TABLE shop.accounts REPLICA IDENTITY FULL;` (idempotent) vào `deploy/postgres/init/02-source.sql`, nạp bằng `make db-init`; kiểm: `accounts|f` (FULL), `transactions|d` (giữ nguyên, chỉ-insert nên không cần).
   Sau khi nộp lại ingest, hai lô generator (có upsert account, `max(updated_at)` của `shop.accounts` đổi sang 18:52:55 UTC) không làm job ingest `90202ad1` rời trạng thái `RUNNING`.
-- Hai slot ghi trùng slot TaskManager: 2 slot/TM đủ cho ingest (2 task) + tiering (2) nhưng một câu đếm bounded phải huỷ job khác trước, nếu không hết thời gian chờ.
+- Hai slot ghi trùng slot TaskManager: 2 slot/TM đủ cho ingest (2 task) + tiering (2) nhưng một câu đếm bounded phải huỷ job khác trước, nếu không hết thời gian chờ. (Cập nhật Task 8: TaskManager nay có 6 slot, xem `docs/ops/runbook.md`.)
 - Iceberg 1.10.1 (Fluss) cùng classpath với `iceberg-flink-runtime` 1.12: chạy được nhờ workaround ở lỗi 3, nhưng chưa kiểm các đường khác của runtime 1.12.
 
 ## Vòng sửa 1 (sau review)

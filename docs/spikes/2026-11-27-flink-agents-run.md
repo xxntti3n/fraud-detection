@@ -25,12 +25,15 @@ Trả lời: **có**, sau 1 lỗi của Flink Agents (bên dưới). Job `fraud-
 6. **Ruling: nguồn HistoryTool** = Postgres `shop.transactions` qua JDBC chỉ đọc (`autoCommit=false` + `setReadOnly(true)` => pgjdbc gửi `BEGIN READ ONLY`; với autoCommit bật `setReadOnly` mặc định không có tác dụng, nên vòng 1 chưa đúng), SQL cố định có tham số, `LIMIT` bị chặn bởi `MAX_HISTORY=20`; cấu hình bằng env `POSTGRES_JDBC_URL/USER/PASSWORD` trên TaskManager (thêm vào compose). Lý do: Postgres là nguồn sự thật, driver đã có trong image, không cần scan Fluss có biên cho mỗi lần gọi. Chi phí nếu sai: thêm một kết nối từ TaskManager tới Postgres nguồn (dùng chung tài khoản `fraud`, chưa có role chỉ-đọc riêng) và lịch sử có thể chậm hơn Fluss vài giây; đổi sang scan Fluss chỉ cần thay `HistoryTool.Source`.
 7. **litellm bị OOM-kill ở `mem_limit: 512m`** (exit 137, `OOMKilled=true`, không log) và cả ở 900m; chạy được ở 1200m, thực đo ~975MiB đến 1GiB khi chạy. Đã nâng `mem_limit` lên 1200m trong compose. Tác dụng phụ: phải tạm dừng `fraud-trino-1` để đủ RAM (VM 6GiB, `MemAvailable` xuống ~270MB khi AGENT + litellm chạy cùng DETECT/ingest/tiering).
 8. **Không đủ slot**: TaskManager có 4 slot, ingest(1)+tiering(1)+DETECT(1)+AGENT(1) đầy; mọi query SQL đọc (bounded) cần thêm slot nên phải hủy AGENT để đọc `verdicts`. Cần tăng slot hoặc hạ độ song song ở Task 10.
+   > Cập nhật (Task 8): TaskManager nay có 6 slot, xem `docs/ops/runbook.md` mục 1.
 
 Về chỉ-đọc: unit test chỉ kiểm thứ tự gọi trên kết nối giả (`setAutoCommit(false)` -> `setReadOnly(true)` -> prepare, có `rollback`, `setQueryTimeout`), KHÔNG kiểm Postgres thật từ chối ghi; JDBC có `loginTimeout/connectTimeout/socketTimeout` = `HISTORY_DB_TIMEOUT_S` (mặc định 5). Tài khoản DB vẫn là tài khoản chủ chung `fraud` (chưa có role chỉ-đọc), nên đây là lớp bảo vệ phía client, không phải quyền hạn.
 
 ## Gọi trùng khi candidate bị phát lại (đo)
 
 Chèn lại `candidate_id = t6-spike-1` (đúng như DETECT restart phát lại), AGENT mới nộp đọc từ mốc đó: litellm nhận thêm 2 lượt chat (8 -> 10 completion), và `verdicts` có **2 dòng cùng `verdict_id`** (`legit 0.85` rồi `legit 0.7`). Tức là: gọi LLM lặp lại, tốn tiền, và kết quả không tất định kể cả `temperature=0`. Không có dedup store (đúng chỉ thị). Task 7 phải upsert theo `verdict_id` và chấp nhận dòng sau thắng.
+
+> **Đính chính (Task 9):** "dòng sau thắng" không phải quyết định đã chốt. Task 7 chốt trigger đơn điệu trên `shop.alerts` (alert > review > dismiss, không bao giờ hạ bậc), xem `2026-11-27-sink-alerts.md` và spec mục 10.
 Lưu ý: ở lần chạy 2 job khởi động mới từ timestamp, nên chưa đo trường hợp một job đang chạy tự khôi phục từ checkpoint (Action State Store tắt: spec đã chấp nhận gọi lặp khi recovery).
 
 ## Bộ nhớ (`docker stats`, lúc AGENT + litellm đang chạy)

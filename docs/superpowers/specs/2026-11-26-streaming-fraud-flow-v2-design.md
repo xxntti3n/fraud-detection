@@ -27,7 +27,7 @@ Anti-goal: thêm thành phần/bước chỉ để đủ tên công nghệ.
 ## 3. Flow
 
 ```
-Postgres: transactions, accounts   (+ bộ sinh dữ liệu giả)
+Postgres `fraud`, schema `shop`: transactions, accounts   (+ bộ sinh dữ liệu giả)
    │ Flink CDC (postgres-cdc)
    ▼
 Fluss
@@ -47,18 +47,22 @@ Fluss  fluss.fraud.candidates  bảng log (chỉ thêm)  ← ca nghi ngờ + b�
 Fluss  fluss.fraud.verdicts    bảng log             ← decision, confidence, reasons
    │
    ├─ Fluss tiering (table.datalake.enabled) ─▶ Iceberg (candidates, verdicts, transactions)
-   └─ Job SINK (Flink SQL, ngưỡng cố định) ─▶ Postgres `alerts` ─▶ UI
+   └─ Job SINK (Flink SQL, ngưỡng cố định) ─▶ Postgres `shop.alerts` ─▶ UI
 ```
+
+Tên thật (không có tầng `ods.*`/`dwd.*`): Postgres database `fraud`, schema `shop` (`shop.accounts`, `shop.transactions`, `shop.alerts`);
+Fluss database `fraud` (`fluss.fraud.accounts`, `fluss.fraud.transactions`, `fluss.fraud.candidates`, `fluss.fraud.verdicts`);
+Iceberg đọc qua Trino là `lake.fraud.*`.
 
 ## 4. Mỗi chặng (và căn cứ)
 
 - **CDC → Fluss**: `postgres-cdc` (SQL source) ghi vào Fluss. Dimension là bảng PK. Giao dịch là **bảng log**: nguồn CDC bỏ update/delete (`debezium.skipped.operations=u,d`) và đọc thành append-only (`scan.read-changelog-as-append-only.enabled=true`); xem spike `docs/spikes/2026-11-27-cdc-fluss-shape.md`. **Phải dedupe theo `transaction_id`** (ở DETECT hoặc ingest): bảng log không upsert, chạy lại ingest không savepoint ghi trùng toàn bộ dòng (đã đo 80 → 159 dòng, 80 `transaction_id` khác nhau).
 - **DETECT**: luật là câu SQL. `MATCH_RECOGNIZE` cho chuỗi (vd. giao dịch nhỏ rồi lớn trong 1 phút,
-  dùng `WITHIN`); cửa sổ TUMBLE/HOP cho đếm/tổng. Làm giàu bằng lookup join
+  dùng `WITHIN`); `COUNT(*) OVER` RANGE trượt theo event time cho đếm (HOP đã bị bỏ, xem §5). Làm giàu bằng lookup join
   `FOR SYSTEM_TIME AS OF proc_time` vào `fluss.fraud.accounts` (mẫu của blog Fluss, thay cache ngoài).
   Kết quả ghi `fluss.fraud.candidates` là **bảng log**, vì Flink Agents `fromTable` yêu cầu đầu vào insert-only.
   **Lỗi gọi LLM:** Flink Agents 0.3.0 KHÔNG thể phát `decision=error` qua `error-handling-strategy` (FAIL = job chết và restart gọi lại LLM; RETRY = thử rồi chết; IGNORE = bỏ im lặng input). Job bắt lỗi trong kết nối chat tự viết (`PinnedChatConnection`) và phát `decision=error, confidence=0` (kiểm trực tiếp với litellm dừng); thời hạn gọi LLM luôn có giới hạn. Dòng `error` = chưa có kết luận, Task 7 không được coi là legit, và candidate không tự được thử lại. Tool chỉ tra account của candidate (ghim trong kết nối); dữ kiện candidate vào prompt là dữ liệu có đóng khung.
-  **Đã chạy (2026-11-27):** dedup keep-first `ROW_NUMBER() OVER (PARTITION BY transaction_id ORDER BY created_at ASC) = 1` giữ luồng append-only (plan: `Deduplicate(keep=[FirstRow], ... outputInsertOnly=[true])`), nên `MATCH_RECOGNIZE` và HOP nhận được. `candidate_id` = MD5(rule, account_id, `transaction_id` của giao dịch kích hoạt; không dùng timestamp ép STRING); nộp lại DETECT không state ghi lại candidate cũ (đo: 41 -> 84 dòng, id không đổi), nên chặng sau phải upsert theo `candidate_id`. Chi tiết: `docs/spikes/2026-11-27-detect-rules.md`.
+  **Đã chạy (2026-11-27):** dedup keep-first `ROW_NUMBER() OVER (PARTITION BY transaction_id ORDER BY created_at ASC) = 1` giữ luồng append-only (plan: `Deduplicate(keep=[FirstRow], ... outputInsertOnly=[true])`), nên `MATCH_RECOGNIZE` và `COUNT(*) OVER` RANGE nhận được (HOP đã thay bằng `COUNT(*) OVER` RANGE vì cửa sổ chồng nhau cho hai candidate cho một đợt burst, xem §5). `candidate_id` = MD5(rule, account_id, `transaction_id` của giao dịch kích hoạt; không dùng timestamp ép STRING); nộp lại DETECT không state ghi lại candidate cũ (đo: 41 -> 84 dòng, id không đổi), nên chặng sau phải upsert theo `candidate_id`. Chi tiết: `docs/spikes/2026-11-27-detect-rules.md`.
 - **AGENT**: `AgentsExecutionEnvironment.fromTable(candidates, keySelector).apply(agent).toDataStream()` rồi ghi `fluss.fraud.verdicts`.
   Agent là `Agent` tự viết (không phải `ReActAgent` có `output_schema`: JSON hỏng làm job chết hoặc bỏ input, không ra được `decision=error`); lời LLM đi qua `Verdict.parse`. Tool là static method
   `@Tool` tra lịch sử giao dịch của account (Postgres, chỉ đọc, `MAX_HISTORY`). Gọi LLM là async (mặc định của action chat/tool).
@@ -106,15 +110,34 @@ Chọn B. Đây là lựa chọn của tôi, chưa được bạn xác nhận.
 - Phiên bản: Flink 2.2.1, Fluss 1.0.0, Flink CDC 3.7.0, Flink Agents 0.3.0 (bản 0.x, API còn thử nghiệm).
 - Paper: SR-Fraud (arXiv 2609.27287) chỉ mới đọc phần tóm tắt, **chưa đọc kỹ**; không dùng làm căn cứ thiết kế.
 
-## 8. Chưa kiểm chứng — spike trước khi làm
+## 8. Kết quả spike và phần chưa kiểm chứng
 
-1. **Giao dịch vào Fluss: bảng log, nhưng còn một rủi ro mở.** Đã kiểm chứng 2026-11-27: nguồn `postgres-cdc` chỉ-insert (`debezium.skipped.operations=u,d` + `scan.read-changelog-as-append-only.enabled=true`) vào bảng log; `MATCH_RECOGNIZE` trả 7 dòng trên dữ liệu có cặp gian lận; trên bảng PK bị từ chối ("doesn't support consuming update and delete changes"). **Còn mở:** bảng log mất upsert, nộp lại ingest không savepoint làm CDC snapshot lại và ghi trùng (đo: 80 → 159 dòng, 80 `transaction_id` khác nhau), nên luật đếm/tổng theo cửa sổ bị cộng đôi (riêng `MATCH_RECOGNIZE` nhỏ→lớn đo được vẫn 7 khớp trên bảng nhân đôi, nhờ yêu cầu hai dòng liền nhau; không bảo đảm). **Yêu cầu:** DETECT (Task 5) hoặc ingest phải dedupe theo `transaction_id`; **Đã kiểm chứng ở Task 5 (2026-11-27):** dedup keep-first theo `created_at` (event time, không cần `proc_time`) giữ append-only; test replay (ghi lại dòng vào log) không tạo candidate trùng. Xem `docs/spikes/2026-11-27-detect-rules.md`. Chi tiết: `docs/spikes/2026-11-27-cdc-fluss-shape.md`.
-2. ~~Flink Agents 0.3.0 chạy thật trên Flink 2.2 với đầu vào là bảng log Fluss~~ **Đã kiểm chứng 2026-11-27** (3 candidate -> 3 verdict, LLM thật qua litellm). **Còn unverified:** nhánh `decision=error` trên LLM thật, recovery/uid qua savepoint, tải. Lỗi 0.3.0: tham số tool kiểu `int` làm job chết (dùng `Integer`). Xem `docs/spikes/2026-11-27-flink-agents-run.md`.
-3. ~~Tiering sang Iceberg qua Lakekeeper + Silo~~ **Đã kiểm chứng 2026-11-27**: Fluss tiering ghi `transactions` sang Iceberg, Trino đọc 139 = Fluss 139 = Postgres 139,
-   không trùng `transaction_id`. Java 17 ở cả hai image. Cần WORKAROUND jar Iceberg 1.10.1 trong image Flink (iceberg-flink-runtime 1.12 cùng classpath). **Còn unverified:** freshness 30s (hai mẫu đo 17-27s và ~50s, vòng 60s), compaction, restart coordinator/tablet, ALTER TABLE trên bảng đã có dữ liệu (ALTER trên bảng thử mới: đã kiểm), `remote.data.dir` trên S3. Chi tiết: `docs/spikes/2026-11-27-tiering-iceberg.md`.
-4. ~~Nhiều câu luật trong một statement set có dùng chung một lần đọc nguồn không~~ **Đã đo 2026-11-27:** có, job graph chỉ có 1 `TableSourceScan` cho hai luật (mỗi nhánh vẫn có operator `Deduplicate` riêng). Thiết kế không đổi.
-5. Bộ nhớ: Fluss + Flink (DETECT, AGENT, SINK, tiering) + Lakekeeper + Silo + Trino trong 6GiB. **Đo ở Task 6: không vừa** khi AGENT + litellm (~1GiB) chạy cùng ingest, tiering, DETECT và Trino (phải tạm dừng Trino; `MemAvailable` ~270MB). **Slot (Task 7):** ingest + tiering + DETECT + SINK đã dùng đủ 4 slot của TaskManager, AGENT không còn chỗ; **Đã xử lý ở Task 8: TM 6 slot** (5 job + 1 slot rảnh cho test e2e), số đo bộ nhớ ở `docs/ops/runbook.md` mục 4.
-6. ~~`litellm` cần `NINEROUTER_API_KEY` thật~~ **Đã kiểm chứng 2026-11-27**: key hiện có chạy, completion thử HTTP 200 (3.4s). litellm cần ~1GiB RAM (OOM-kill ở 512m và 900m), compose nâng lên 1200m.
+Số đo ngày 2026-11-26..28 trên Colima 6GiB. Số đo vận hành tổng hợp ở `docs/ops/runbook.md`.
+
+### Đã kiểm chứng
+
+| # | Điều cần chứng minh | Kết quả | Chi tiết |
+|-|-|-|-|
+| 1 | Giao dịch vào Fluss dạng bảng log được | Nguồn `postgres-cdc` chỉ-insert (`debezium.skipped.operations=u,d` + `scan.read-changelog-as-append-only.enabled=true`) vào bảng log; `MATCH_RECOGNIZE` trả 7 dòng; trên bảng PK bị từ chối. Bảng log trùng dòng khi nộp lại ingest không savepoint (80 -> 159 dòng, 80 `transaction_id`), nên DETECT dedupe keep-first theo `transaction_id`; replay không tạo candidate trùng | [`cdc-fluss-shape`](../../spikes/2026-11-27-cdc-fluss-shape.md), [`detect-rules`](../../spikes/2026-11-27-detect-rules.md) |
+| 2 | Flink Agents 0.3.0 chạy trên Flink 2.2.1 với đầu vào là bảng log Fluss | 3 candidate -> 3 verdict qua LLM thật (litellm). Lỗi 0.3.0: tham số tool kiểu `int` làm job chết (dùng `Integer`) | [`flink-agents-run`](../../spikes/2026-11-27-flink-agents-run.md) |
+| 3 | Tiering sang Iceberg qua Lakekeeper + Silo | Trino đếm Iceberg = Fluss = Postgres (139, rồi 171 ở lần sau), không trùng `transaction_id`. Cần WORKAROUND jar Iceberg 1.10.1 trong image Flink | [`tiering-iceberg`](../../spikes/2026-11-27-tiering-iceberg.md) |
+| 4 | Nhiều luật trong một statement set dùng chung một lần đọc nguồn | Có: job graph chỉ có 1 `TableSourceScan` cho hai luật (mỗi nhánh vẫn có `Deduplicate` riêng) | [`detect-rules`](../../spikes/2026-11-27-detect-rules.md) |
+| 5 | Verdict -> alert bằng ngưỡng cố định | JDBC upsert theo `verdict_id` vào `shop.alerts`, trigger đơn điệu (xem §4, §10) | [`sink-alerts`](../../spikes/2026-11-27-sink-alerts.md) |
+| 6 | `NINEROUTER_API_KEY` thật chạy qua litellm | Completion thử HTTP 200 (3.4s). litellm cần ~1GiB RAM (OOM-kill ở 512m và 900m), compose đặt 1200m | [`flink-agents-run`](../../spikes/2026-11-27-flink-agents-run.md) |
+| 7 | Đầu-cuối thật | `make smoke` chạy hai nửa: 2 account gian lận -> 2 alert (`fraud` 0.95) sau 29s, Trino = Postgres = 9 dòng, account bình thường không có alert. Một mẫu, không phải SLA | `docs/ops/runbook.md` mục 7 |
+| 8 | DETECT restart có savepoint không phát lại candidate | `COUNT(*)` / `COUNT(DISTINCT candidate_id)` = 152 / 75 trước và sau khôi phục | `docs/ops/runbook.md` mục 5 |
+
+### Bộ nhớ (đo, không vừa nếu chạy hết)
+
+Fluss + Flink (ingest, tiering, DETECT, SINK, AGENT) + Lakekeeper + Silo + Trino + litellm **không chạy đồng thời trên máy 6GiB dùng chung** với các container `delibi-*`: cộng ước tính ~4,68GiB cho `fraud-*` và ~0,98GiB của container khác là ~5775MiB trên 5910MiB, không còn chỗ cho cache/kernel. Vì vậy smoke chạy hai nửa (Trino và litellm không cùng chạy). TaskManager 6 slot (5 job + 1 rảnh cho test e2e); số đo ở `docs/ops/runbook.md` mục 4. Ước tính cộng A + Trino chưa đo đồng thời.
+
+### Chưa kiểm chứng (unverified)
+
+- **Tiering:** freshness 30s (đo 17-27s và ~50s ở hai lô, vòng tiering quan sát 60s); compaction; restart coordinator/tablet; `ALTER TABLE` bật datalake trên bảng đã có dữ liệu (trên bảng mới thì đã kiểm); `remote.data.dir` trên S3.
+- **AGENT:** nhánh `decision=error` mới kiểm với UnknownHost (litellm dừng), chưa kiểm 5xx và quá hạn; khôi phục từ savepoint/checkpoint, `uid` operator và gọi LLM lặp khi job tự restart (Action State Store tắt); tải; giới hạn rate của 9router; tiêm prompt với LLM thật; chất lượng quyết định. Ghim account của tool đã thấy trên LLM thật, nhưng trường hợp LLM đòi account khác chỉ có unit test.
+- **SINK/Postgres:** khôi phục từ checkpoint sau crash (stop có savepoint đã chạy được); việc SINK đọc lại toàn bộ log verdicts; hành vi khi Postgres tạm ngắt (CDC, SINK, HistoryTool).
+- **DETECT:** `scan.startup.mode=earliest` là WORKAROUND thiếu credential S3 để đọc hybrid lake+log; retention log Fluss chưa kiểm.
+- Dọn dẹp từ v1: `dbz_publication` và replication slot `job_a_inbound` (không hoạt động, giữ WAL) còn lại, xem runbook mục 6.
 
 ## 9. Việc sẽ bỏ khỏi v1 nếu duyệt
 

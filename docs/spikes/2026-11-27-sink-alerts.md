@@ -24,12 +24,13 @@ Lịch sử ruling: bản đầu của task này chọn last-write-wins (đo 0.9
    Nguyên nhân (đọc POM): `flink-connector-jdbc-core:4.1.0-2.2` khai `io.openlineage:openlineage-java` (không phải `openlineage-sql-java`) làm dependency và jar jdbc không bundle nó. Sửa: thêm `openlineage-java-1.32.0.jar` (bản của `openlineage.version` trong `flink-connector-jdbc-parent:4.1.0-2.2`) vào `deploy/flink/Dockerfile` (có comment WORKAROUND + điều kiện bỏ). Build lại image và chỉ recreate `sql-gateway` (nơi nộp job; thử trước bằng `docker cp` + restart). jobmanager/taskmanager KHÔNG đổi: job chạy bình thường trên TM chưa có jar này, nên lineage chỉ cần ở phía gateway/planner (lúc nộp). Lần recreate kế của jobmanager/TM sẽ lấy image mới. Docs Flink JDBC không nhắc lineage (đã đọc).
 2. **`TIMESTAMP_LTZ` không được connector JDBC hỗ trợ:** `UnsupportedOperationException: Unsupported type:TIMESTAMP_LTZ(3)`. Sửa: cột đích khai `TIMESTAMP(3)`, `CAST(decided_at AS TIMESTAMP(3))`, và `SET 'table.local-time-zone' = 'UTC'` trong file (Postgres `timestamptz` nhận giá trị UTC; kiểm: `created_at` các dòng cũ hiện đúng `decided_at`).
 3. **Slot:** SINK là job thứ tư trên TM 4 slot (ingest, tiering, DETECT, SINK) nên không còn slot cho bất cứ truy vấn đọc hay `INSERT INTO verdicts` nào (`NoResourceAvailableException: Could not acquire the minimum required resources`). Test e2e của mình ghi verdict giả bằng `INSERT` (một job/lần) nên cần 1 slot rảnh: test fail với thông báo rõ nếu `slots-available < 1`. Lúc đo mình tạm huỷ job tiering, chạy test, nộp lại tiering bằng `docker compose up -d --no-deps --force-recreate tiering` (one-shot idempotent). **Stack hiện tại: 0 slot rảnh khi AGENT tắt.** Cần tăng slot hoặc hạ độ song song (đã ghi ở S4 mục 8, việc của Task 10).
+   > Cập nhật (Task 8): TaskManager nay có 6 slot, xem `docs/ops/runbook.md` mục 1.
 
 ## Đo
 
 - Trong khi test: `INSERT INTO fluss.fraud.verdicts` -> dòng `alerts` xuất hiện **1.5s** (đã gồm thời gian nộp job INSERT); (đo TRƯỚC khi có trigger, last-write-wins) bản trùng hạ `fraud 0.95 -> 0.5` hiện ở Postgres sau **7.4s** (một mẫu; JDBC flush + checkpoint 10s tuỳ pha), nâng lại 0.99 sau 1.9s. Sau khi có trigger hành vi đó bị chặn (test e2e: hạ bậc không đổi dòng). Một mẫu mỗi loại: chỉ là cỡ độ lớn, không phải SLA.
 - Dòng cũ từ các task trước (`t6fix-1`, `t6fix-2` -> `review`, `t6-spike-1` -> `dismiss` 0.7, ...) được đọc từ đầu log lúc job khởi động: 5 dòng `alerts` (3 `dismiss`, 2 `review`) khớp ánh xạ.
-- Test: 13 test (`tests/test_alerts_e2e.py`) PASS trong 23s; toàn bộ `tests/` 24 PASS.
+- Test: lần đo đầu 13 test PASS trong 23s. Số hiện tại (`pytest --collect-only`, 2026-11-28): 14 test trong `tests/test_alerts_e2e.py`, 29 trong `tests/`; lần chạy e2e gần nhất 14/14 PASS (`docs/ops/runbook.md` mục 6).
 
 ## Chưa kiểm chứng
 
