@@ -201,7 +201,7 @@ services:
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
         jobmanager.memory.process.size: 1g
-        taskmanager.numberOfTaskSlots: 2
+        taskmanager.numberOfTaskSlots: 6
         execution.checkpointing.interval: 10s
         state.checkpoints.dir: file:///opt/flink/checkpoints
         restart-strategy.type: fixed-delay
@@ -221,7 +221,7 @@ services:
     environment:
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
-        taskmanager.numberOfTaskSlots: 4
+        taskmanager.numberOfTaskSlots: 6
         taskmanager.memory.process.size: 1536m
         execution.checkpointing.interval: 10s
         state.checkpoints.dir: file:///opt/flink/checkpoints

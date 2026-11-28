@@ -1,6 +1,6 @@
 COMPOSE = docker compose -f deploy/docker-compose.yml
 
-.PHONY: up down logs test lint smoke db-init
+.PHONY: up down logs test test-e2e lint smoke db-init
 
 up:
 	$(COMPOSE) up -d --build
@@ -22,11 +22,18 @@ db-init:
 			echo "đã nạp deploy/postgres/init/$$f"; \
 		done
 
+# Test không cần stack: generator, run_sql, logic thuần của smoke (pytest) + test đơn vị của job AGENT (Maven).
 test:
-	@echo "chưa có test (plan v2 Task 2+)"
+	uv run --no-project --with pytest pytest tests/test_generator.py tests/test_run_sql.py tests/test_smoke.py -q
+	cd jobs/agent && mvn -o -q test
+
+# E2E: cần stack chạy + job DETECT/SINK RUNNING + 1 slot rảnh (docs/ops/runbook.md). Ghi dữ liệu thật vào stack.
+test-e2e:
+	uv run --no-project --with pytest pytest tests/test_detect_e2e.py tests/test_alerts_e2e.py -q
 
 lint:
 	@echo "chưa có lint (plan v2 Task 9)"
 
+# Smoke đầu-cuối thật (LLM thật, mất vài phút): `make smoke` hoặc `make smoke ARGS="--phase alerts"`.
 smoke:
-	@echo "chưa có smoke (plan v2 Task 8)"
+	scripts/smoke.sh $(ARGS)

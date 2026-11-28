@@ -238,16 +238,16 @@ def _psql_command(user: str, database: str) -> list[str]:
     return command
 
 
-def write_sql(sql: str, *, user: str, database: str) -> None:
-    """Chạy `sql` trong một transaction psql trên container Postgres đang chạy."""
+def _run_psql(command: list[str], sql: str) -> str:
+    """Chạy `command` (psql trong container) với `sql` trên stdin; trả stdout."""
     env = os.environ.copy()
     # Compose từ chối file có biến `:?` rỗng; psql không cần key này.
     if not env.get("NINEROUTER_API_KEY"):
         env["NINEROUTER_API_KEY"] = "dummy"
     try:
         result = subprocess.run(
-            _psql_command(user, database),
-            input=f"BEGIN;\n{sql}COMMIT;\n",
+            command,
+            input=sql,
             text=True,
             capture_output=True,
             cwd=str(_REPO_ROOT),
@@ -256,12 +256,25 @@ def write_sql(sql: str, *, user: str, database: str) -> None:
         )
     except FileNotFoundError as exc:
         raise RuntimeError(
-            "không tìm thấy `docker`; cần docker compose để ghi Postgres"
+            "không tìm thấy `docker`; cần docker compose để truy cập Postgres"
         ) from exc
     if result.returncode != 0:
         raise RuntimeError(
             f"psql thất bại (exit {result.returncode}): {result.stderr.strip()}"
         )
+    return result.stdout
+
+def write_sql(sql: str, *, user: str, database: str) -> None:
+    """Chạy `sql` trong một transaction psql trên container Postgres đang chạy."""
+    _run_psql(_psql_command(user, database), f"BEGIN;\n{sql}COMMIT;\n")
+
+_QUERY_SEPARATOR = "|"
+
+def query_rows(sql: str, *, user: str, database: str) -> list[list[str]]:
+    """Chạy một câu SELECT, trả mỗi dòng là danh sách cột dạng chuỗi (tách bằng `|`, nên cột không được chứa `|`)."""
+    command = _psql_command(user, database) + ["-At", "-F", _QUERY_SEPARATOR]
+    output = _run_psql(command, sql)
+    return [line.split(_QUERY_SEPARATOR) for line in output.splitlines() if line]
 
 
 def main(argv: list[str] | None = None) -> int:
